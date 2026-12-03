@@ -146,6 +146,13 @@ from pr_agent.algo.ai_handlers.litellm_helpers import (
     get_repetition_penalty,
 )
 from pr_agent.algo.ai_handlers.openrouter_model_info import MODEL_CONTEXT_TIMEOUT, fetch_model_context
+from pr_agent.algo.ai_handlers.tool_calling import (
+    ToolCompletion,
+    ToolsUnsupportedError,
+    handle_streaming_tool_response,
+    tool_completion_from_response,
+    usage_dict,
+)
 from pr_agent.algo.instruction_context import append_protected_system_instructions
 from pr_agent.algo.prompt_fragments import render_skills_prefix
 from pr_agent.algo.run_details import _as_decimal_cost, record_ai_call
@@ -3705,6 +3712,40 @@ class LiteLLMAIHandler(BaseAiHandler):
             kwargs["custom_llm_provider"] = custom_llm_provider
         return kwargs, system, user
 
+    def supports_tools(self, model: str, mode: str = "auto") -> bool:
+        """Whether ``model`` can take a native tool-calling request; ``mode`` is "auto", "on" or "off"."""
+        mode = str(mode or "auto").strip().lower()
+        if mode == "off":
+            return False
+        # These models get system and user folded into one message, which tool-calling history cannot express.
+        if self._uses_user_message_only(model) or self._custom_reasoning_model():
+            return False
+        if mode == "on":
+            return True
+        try:
+            return bool(litellm.supports_function_calling(
+                model=model, custom_llm_provider=self._custom_llm_provider or None))
+        except Exception:
+            get_logger().debug(f"litellm cannot tell whether {model} supports tool calling")
+            return False
+
+    async def chat_completion_with_tools(
+        self, model: str, messages: list[dict], tools: list[dict] | None, temperature: float = 0.2,
+    ) -> ToolCompletion:
+        """One tool-calling turn over the same routing, credentials and retries as ``chat_completion``.
+
+        ``messages`` is the full history (system first). ``tools=None`` asks for a final text answer.
+        """
+        if self._uses_user_message_only(model) or self._custom_reasoning_model():
+            raise ToolsUnsupportedError(f"{model} takes a single user message, so it cannot run tool calls")
+        system = next((m.get("content") or "" for m in messages if m.get("role") == "system"), "")
+        user = next((m.get("content") or "" for m in messages if m.get("role") == "user"), "")
+        return await self._chat_completion_with_retry(
+            model, system, user, temperature, None,
+            configured_deployment_id=self.deployment_id,
+            tool_request={"messages": messages, "tools": tools},
+        )
+
     @retry(
         retry=retry_if_exception(_should_retry_same_model),
         stop=_stop_same_model_retries,
@@ -3720,6 +3761,7 @@ class LiteLLMAIHandler(BaseAiHandler):
         img_path: str = None,
         *,
         configured_deployment_id: str | None,
+        tool_request: dict | None = None,
     ):
         # This LiteLLM setting must cover PR-Agent's own diagnostics as well as
         # LiteLLM callbacks; otherwise DEBUG logs still contain the full diff.
@@ -3778,6 +3820,11 @@ class LiteLLMAIHandler(BaseAiHandler):
                     cache_control_injection_points=cache_control_injection_points,
                     bedrock_guardrail_config=bedrock_guardrail_config,
                 )
+                if tool_request is not None:
+                    # Tool-calling turns carry their own history; routing, credentials and limits stay shared.
+                    kwargs["messages"] = tool_request["messages"]
+                    if tool_request.get("tools"):
+                        kwargs["tools"] = tool_request["tools"]
 
                 if not hide_message_logs:
                     get_logger().debug("Prompts", artifact={"system": system, "user": user})
@@ -3788,7 +3835,7 @@ class LiteLLMAIHandler(BaseAiHandler):
 
                 # Get completion with automatic streaming detection
                 resp, finish_reason, response_obj = await self._get_completion(
-                    _stream_cleanup=stream_cleanup, **kwargs,
+                    _stream_cleanup=stream_cleanup, _tool_mode=tool_request is not None, **kwargs,
                 )
 
             except openai.RateLimitError as e:
@@ -3831,7 +3878,7 @@ class LiteLLMAIHandler(BaseAiHandler):
                 _aws_imds, stream_cleanup=fallback_stream_cleanup,
             ):
                 resp, finish_reason, response_obj = await self._get_completion(
-                    _stream_cleanup=fallback_stream_cleanup, **fallback_kwargs,
+                    _stream_cleanup=fallback_stream_cleanup, _tool_mode=tool_request is not None, **fallback_kwargs,
                 )
 
         # Bedrock returns a successful response whose content is the guardrail's block message.
@@ -3869,6 +3916,8 @@ class LiteLLMAIHandler(BaseAiHandler):
 
         self._record_completion_metadata(response_obj, model=model, display_model=user_model)
 
+        if tool_request is not None:
+            return ToolCompletion(message=resp, finish_reason=finish_reason, usage=usage_dict(response_obj))
         return resp, finish_reason
 
     async def probe_completion(self, model: str, *, max_tokens: int = 10, timeout: int = 10, _completion=None) -> None:
@@ -3943,9 +3992,11 @@ class LiteLLMAIHandler(BaseAiHandler):
                     else:
                         stream_cleanup.append(response)
 
-    async def _get_completion(self, *, _stream_cleanup=None, **kwargs):
+    async def _get_completion(self, *, _stream_cleanup=None, _tool_mode=False, **kwargs):
         """
         Wrapper that automatically handles streaming for required models.
+
+        With ``_tool_mode`` the first element is the assistant message dict (which may hold only tool calls).
         """
         model = kwargs["model"]
         custom_llm_provider = str(kwargs.get("custom_llm_provider") or "").strip().lower()
@@ -3968,11 +4019,15 @@ class LiteLLMAIHandler(BaseAiHandler):
             else:
                 get_logger().info(f"Using streaming mode for model {model}")
             response = await self._acompletion(**kwargs)
+            if _tool_mode:
+                return await handle_streaming_tool_response(response, model=model, stream_cleanup=_stream_cleanup)
             if _stream_cleanup is None:
                 return await _handle_streaming_response(response, model=model)
             return await _handle_streaming_response(response, model=model, stream_cleanup=_stream_cleanup)
         else:
             response = await self._acompletion(**kwargs)
+            if _tool_mode:
+                return tool_completion_from_response(response, model)
             if response is None or len(response["choices"]) == 0:
                 raise openai.APIError(
                     f"No choices in model response from {model}",

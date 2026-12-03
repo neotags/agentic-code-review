@@ -507,6 +507,26 @@ clear win.
 | D | **Phase 1.5**: codegraph tools + seed, custom image target, sre-gitops image/ECR/limits. | Medium; needs measured Linux numbers |
 | E | **Phase 2**: MCP (Jira, Confluence, KB) tools in the explorer registry, `linked_context` pre-injection, optional dependency, with the controls in "Context sources and judging". Needs maintainer sign-off for the dependency. | Higher |
 
+## Implementation status
+
+- **A** (refactors) and **B** (phase 0) are done. **C** (phase 1 without codegraph) is done, with these
+  differences from the sections above:
+  - `max_wall_clock_sec` bounds the whole producer (clone + explorer turns), and `max_wall_clock_sec_cap`
+    defaults to 200, not 400, so the cap itself stays under the 240 s gunicorn worker timeout.
+    `clone_timeout_sec` is also limited to half of `max_wall_clock_sec`.
+  - `per_commit_exploration` and `max_explorations_per_run` are not implemented: per-commit mode explores the PR
+    head once and reuses the notes. The keys are not in `configuration.toml` until the opt-in exists.
+  - A gated-out run (provider, tool support, author/fork policy, busy semaphore) falls back to the phase 0
+    producer; a failed exploration yields `""`.
+  - GitLab author association maps project access levels: Owner → `OWNER`, Maintainer/Developer → `MEMBER`,
+    lower → `CONTRIBUTOR`, non-member → `NONE`. Unknown association or fork status counts as untrusted.
+  - `chat_completion_with_tools` reuses `_chat_completion_with_retry` (routing, credentials, retries, AWS
+    fallback) through an internal `tool_request` argument instead of a second request path.
+- Open item 1 is verified: `litellm.stream_chunk_builder` in litellm 1.110.1 reassembles streamed tool calls
+  (including split argument fragments) and usage. Open item 5 is settled for v1: GitHub and GitLab only.
+- Not yet verified against a real host: open item 4 (SHA fetch acceptance); the ref fallback covers a refusal.
+- `code_search` needs `rg`, which arrives with the image work in **D**; until then it is simply not registered.
+
 ## Open items to verify before PR C/D
 
 1. `litellm.stream_chunk_builder` reassembles tool calls and usage in litellm 1.110.1.

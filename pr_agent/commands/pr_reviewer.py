@@ -10,6 +10,7 @@ from openai import APIError
 from pydantic import ValidationError
 
 from pr_agent.algo.agentic import build_agent_context, clip_agent_context
+from pr_agent.algo.agentic.workspace import close_agentic_run
 from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
 from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
 from pr_agent.algo.artifacts import get_artifact_context, prompt_boundary_markers, resolve_artifact_path
@@ -490,6 +491,14 @@ class PRReviewer:
         return incremental
 
     async def run(self) -> None:
+        try:
+            await self._run_entry()
+        finally:
+            # The outermost entry owns the agentic clone, so per-commit runs and _review_as_one
+            # re-entering _run_review reuse it and it is removed exactly once.
+            close_agentic_run(self)
+
+    async def _run_entry(self) -> None:
         if (
             _as_bool_setting(get_settings().pr_reviewer.get("per_commit_review", False))
             and not hosted_markdown_export.get()

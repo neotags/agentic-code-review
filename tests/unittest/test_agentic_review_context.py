@@ -99,7 +99,7 @@ async def test_never_raises(agentic_on, monkeypatch):
 
 
 async def test_unknown_producer_returns_empty(agentic_on, monkeypatch):
-    monkeypatch.setitem(get_settings().agentic_review, "producer", "explore")
+    monkeypatch.setitem(get_settings().agentic_review, "producer", "bogus")
     assert await build_agent_context(REVIEWER, [_file("a.py", "x = 1\n")]) == ""
 
 

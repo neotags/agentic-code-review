@@ -1,4 +1,4 @@
-"""Extra codebase context for /review (design/agentic_code_review.md, phase 0).
+"""Extra codebase context for /review (design/agentic_code_review.md).
 
 ``build_agent_context`` returns a text block injected into the review prompt as ``agent_context``. It is
 additive and fail-open: when the feature is off or anything goes wrong it returns ``""`` and the review
@@ -7,10 +7,11 @@ proceeds diff-only.
 
 import re
 
+from pr_agent.algo.agentic.settings import PRODUCER_CHANGED_FILES, PRODUCER_EXPLORE, load_settings
 from pr_agent.algo.file_filter import filter_ignored
 from pr_agent.algo.language_handler import filter_bad_extensions
 from pr_agent.algo.setting_utils import _as_bool_setting
-from pr_agent.algo.token_budget import get_max_tokens
+from pr_agent.algo.token_budget import clip_tokens, get_max_tokens
 from pr_agent.algo.token_handler import TokenEncoder
 from pr_agent.algo.types import EDIT_TYPE
 from pr_agent.config_loader import get_settings
@@ -18,7 +19,6 @@ from pr_agent.log import get_logger
 
 DEFAULT_CONTEXT_MAX_TOKENS = 12000
 MODEL_WINDOW_SHARE = 0.25
-PRODUCER_CHANGED_FILES = "changed_files"
 _HEADER = "Full content of changed files at the PR head (line-numbered):"
 _SECTION_PREFIX = "File: "
 # Every content line starts with a line number, so a section boundary cannot occur inside a file.
@@ -97,8 +97,9 @@ async def build_agent_context(reviewer, diff_files) -> str:
     try:
         if not is_enabled():
             return ""
-        producer = str(get_settings().get("agentic_review.producer", PRODUCER_CHANGED_FILES)).strip().lower()
-        if producer != PRODUCER_CHANGED_FILES:
+        settings = load_settings()
+        producer = settings.producer
+        if producer not in (PRODUCER_CHANGED_FILES, PRODUCER_EXPLORE):
             get_logger().warning(f"agentic_review: unsupported producer '{producer}', skipping")
             return ""
         if not diff_files:
@@ -106,6 +107,13 @@ async def build_agent_context(reviewer, diff_files) -> str:
         files = _analyzable_files(diff_files)
         if not files:
             return ""
+        if producer == PRODUCER_EXPLORE:
+            from pr_agent.algo.agentic.explore import build_explore_context
+
+            text = await build_explore_context(reviewer, files, settings)
+            if text is not None:
+                return text
+            producer = PRODUCER_CHANGED_FILES  # gated out: fall back to the no-clone producer
         text = _render_changed_files(files, _context_max_tokens())
         get_logger().info("agentic_review: context built", artifact={"producer": producer, "chars": len(text)})
         return text
@@ -127,6 +135,8 @@ def clip_agent_context(text: str, model: str) -> str:
     try:
         if _count_tokens(text) <= limit:
             return text
+        if not text.startswith(_HEADER):  # explorer notes: cut at a line boundary
+            return clip_tokens(text, limit, delete_last_line=True)
         sections = [part for part in _SECTION_SPLIT.split(text) if part.startswith(_SECTION_PREFIX)]
         return _pack_sections(sections, limit)
     except Exception:

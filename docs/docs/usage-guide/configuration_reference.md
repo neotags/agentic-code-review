@@ -169,8 +169,23 @@ See [Agentic review context](../core-abilities/agentic_review.md).
 | --- | --- | --- |
 | `enabled` | false | adds an agent_context block to /review; a repo may set it only when the host sets allow_repo_enable = true |
 | `allow_repo_enable` | false | Host-only; lets a repo .pr_agent.toml set agentic_review.enabled |
-| `producer` | "changed_files" | Host-only; context producer, only "changed_files" (full head content of changed files) exists today |
+| `producer` | "changed_files" | Host-only; "changed_files" (head content of changed files) or "explore" (clone + tool-calling explorer) |
 | `context_max_tokens` | 12000 | Host-only; positive token cap for the agent_context block, also clipped to 25% of each model's input window |
+| `model` | "" | Host-only; explorer model for producer = "explore"; empty uses config.model. Not part of fallback_models |
+| `tool_calling` | "auto" | Host-only; "auto" (LiteLLM metadata), "on" or "off"; "off" disables the explorer |
+| `max_iterations` | 8 | explorer model turns; a repo may lower it, never above max_iterations_cap |
+| `max_total_tokens` | 120000 | explorer prompt + completion tokens; a repo may lower it, never above max_total_tokens_cap |
+| `max_wall_clock_sec` | 180 | whole explorer run (clone + turns); keep under the worker timeout; capped by max_wall_clock_sec_cap |
+| `tool_output_max_tokens` | 3000 | Host-only; token cap on each explorer tool result |
+| `clone_timeout_sec` | 120 | Host-only; clone + fetch + checkout timeout, at most half of max_wall_clock_sec |
+| `clone_max_size_mb` | 500 | Host-only; checkout larger than this aborts exploration |
+| `max_concurrent_runs` | 1 | Host-only; explorer runs at once per worker; a run that waits over 5 s falls back to "changed_files" |
+| `tools_enabled` | ["code_search", "read_file", "list_files"] | Host-only; explorer tools; code_search needs ripgrep (rg) on PATH |
+| `max_iterations_cap` | 12 | Host-only ceiling for max_iterations |
+| `max_total_tokens_cap` | 250000 | Host-only ceiling for max_total_tokens |
+| `max_wall_clock_sec_cap` | 200 | Host-only ceiling for max_wall_clock_sec; the gunicorn worker timeout is 240 s |
+| `allow_fork_prs` | false | Host-only; let fork PRs run the explorer (otherwise they get "changed_files") |
+| `allowed_author_associations` | ["OWNER", "MEMBER", "COLLABORATOR"] | Host-only; PR author associations that may run the explorer; "*" allows all |
 
 
 ## `[pr_reviewer]` — /review {#pr_reviewer-review}

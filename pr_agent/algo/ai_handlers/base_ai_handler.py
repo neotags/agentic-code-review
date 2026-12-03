@@ -50,6 +50,16 @@ class BaseAiHandler(ABC):
             {"role": "user", "content": user_prompt},
         ]
 
+    def supports_tools(self, model: str, mode: str = "auto") -> bool:
+        """Whether this handler can run native tool-calling turns for ``model``. Only LiteLLM can today."""
+        return False
+
+    async def chat_completion_with_tools(self, model: str, messages: list[dict], tools, temperature: float = 0.2):
+        """One native tool-calling turn; see LiteLLMAIHandler.chat_completion_with_tools."""
+        from pr_agent.algo.ai_handlers.tool_calling import ToolsUnsupportedError
+
+        raise ToolsUnsupportedError(f"{type(self).__name__} does not support tool calling")
+
     @abstractmethod
     async def chat_completion(self, model: str, system: str, user: str, temperature: float = 0.2, img_path: str = None):
         """

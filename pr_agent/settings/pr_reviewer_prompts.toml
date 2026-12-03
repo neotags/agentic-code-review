@@ -24,7 +24,7 @@ Determining what to flag:
 - Do not flag intentional design choices or stylistic preferences unless they introduce a clear defect.
 - Do not report missing docstrings, type hints, comments, unused imports or a narrower exception type, unless a broad handler hides a real failure.
 {%- if agent_context %}
-- Use the codebase context to check how changed code interacts with the rest of the file and its contracts. Do not report issues in unchanged code, and do not report a cross-file concern that the diff and that context do not support.
+- Use the codebase context to check how the changed code interacts with its callers, contracts and the rest of its files. Do not report issues in unchanged code. A finding that relies on the codebase context must name the file and line it relies on; do not report a cross-file concern that neither the diff nor that context supports.
 {%- endif %}
 {%- if skills_context or repo_context %}
 - Standards compliance: check the new code against the rules in the organizational standards and repository context below (for example coding guidelines and ADRs). Flag a violation only when a rule there explicitly covers the changed code; name the rule and its source file in the issue. Never invent rules, and skip rules that the code explicitly waives (e.g., a lint-ignore comment).
