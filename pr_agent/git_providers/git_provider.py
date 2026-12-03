@@ -384,6 +384,27 @@ def _is_line_number(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def git_credential_env(repo_url: str, base_env: dict) -> tuple[str, dict]:
+    """Return ``repo_url`` without userinfo and ``base_env`` carrying its token as a git http.extraHeader.
+
+    Keep the credential out of every git argv: remove URL userinfo and resend the token as an
+    http.extraHeader through the GIT_CONFIG_* environment. Git applies that config to the subprocesses it
+    spawns (including git-remote-http) without putting the credential on any command line. ``base_env`` is
+    not modified.
+    """
+    clean_repo_url = _URL_USERINFO_RE.sub(lambda match: match.group("scheme"), repo_url)
+    authorization_header = _clone_authorization_header(repo_url)
+    if clean_repo_url == repo_url or authorization_header is None:
+        return clean_repo_url, base_env
+    inherited_count = int(base_env.get("GIT_CONFIG_COUNT", "0"))
+    return clean_repo_url, {
+        **base_env,
+        f"GIT_CONFIG_KEY_{inherited_count}": "http.extraHeader",
+        f"GIT_CONFIG_VALUE_{inherited_count}": authorization_header,
+        "GIT_CONFIG_COUNT": str(inherited_count + 1),
+    }
+
+
 class GitProvider(ABC):
     # Keep manual-command reuse opt-in because providers can retain PR revision state.
     reuse_for_manual_command = False
@@ -580,20 +601,7 @@ class GitProvider(ABC):
             )
             ssl_env = os.environ.copy()
 
-        # Keep the credential out of every git argv: remove URL userinfo and resend the
-        # token as an http.extraHeader through the GIT_CONFIG_* environment. Git applies
-        # that config to the subprocesses it spawns (including git-remote-http) without
-        # putting the credential on any command line.
-        clean_repo_url = _URL_USERINFO_RE.sub(lambda match: match.group("scheme"), repo_url)
-        authorization_header = _clone_authorization_header(repo_url)
-        if clean_repo_url != repo_url and authorization_header is not None:
-            inherited_count = int(ssl_env.get("GIT_CONFIG_COUNT", "0"))
-            ssl_env = {
-                **ssl_env,
-                f"GIT_CONFIG_KEY_{inherited_count}": "http.extraHeader",
-                f"GIT_CONFIG_VALUE_{inherited_count}": authorization_header,
-                "GIT_CONFIG_COUNT": str(inherited_count + 1),
-            }
+        clean_repo_url, ssl_env = git_credential_env(repo_url, ssl_env)
 
         subprocess.run([
             "git", "clone",

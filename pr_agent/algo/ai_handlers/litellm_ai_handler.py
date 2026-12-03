@@ -3240,6 +3240,471 @@ class LiteLLMAIHandler(BaseAiHandler):
             configured_deployment_id=configured_deployment_id,
         )
 
+    def _build_request_kwargs(
+        self,
+        model: str,
+        system: str,
+        user: str,
+        temperature: float,
+        img_path: str | None,
+        *,
+        routed_model: str,
+        request_provider: str | None,
+        custom_llm_provider: str,
+        deployment_id: str | None,
+        provider_request_params: dict,
+        cache_control_injection_points,
+        bedrock_guardrail_config,
+    ) -> tuple[dict, str, str]:
+        """Build the LiteLLM request kwargs for one completion call.
+
+        ``model`` is the normalized completion model. Returns ``(kwargs, system, user)``; the prompts
+        are returned because models that take no system message get both folded into ``user``.
+        """
+        openrouter_model = self._canonical_openrouter_model(model, request_provider)
+        family_model = openrouter_model.rsplit(":", 1)[0] if openrouter_model else model
+        capability_model = (
+            family_model
+            if openrouter_model and openrouter_model.endswith((":nitro", ":floor"))
+            else openrouter_model or model
+        )
+        normalized_system, user = self.normalize_request_prompts(model, system, user)
+        if normalized_system != system:
+            get_logger().warning(
+                "Empty system prompt for claude model. Adding a newline character to prevent OpenAI API error.")
+        system = normalized_system
+        messages = self.build_request_messages(
+            model,
+            system,
+            user,
+            image_path=img_path,
+        )
+        self._split_system_prompt_for_skills_cache(messages, model, cache_control_injection_points)
+
+        thinking_kwargs_gpt5 = None
+        openrouter_reasoning_effort = None
+        # Detect GPT-5 family regardless of provider prefix(es) on the model name.
+        # Users sometimes put a provider prefix in config (e.g. "openai/gpt-5.1-codex-max"),
+        # and Azure mode auto-prepends "azure/", which together can produce stacked prefixes
+        # like "azure/openai/gpt-5...". Without normalization the GPT-5 path is skipped and
+        # litellm rejects the request with UnsupportedParamsError for temperature=0.2.
+        gpt6_model = self._gpt6_model_name(family_model.removeprefix("openrouter/"))
+        preserved_gpt6_alias = (
+            bool(openrouter_model) and family_model.endswith("_thinking")
+            and gpt6_model in GPT6_PROVIDER_BRIDGE_MODELS
+        )
+        bridge_model = gpt6_model or family_model.rsplit("/", 1)[-1].removesuffix("_thinking")
+        terra_gateway_route = self._is_custom_terra_gateway(family_model, custom_llm_provider)
+        non_native_gpt6_model = (
+            (request_provider not in ("openai", "azure", "azure_ai", "openrouter")
+             or custom_llm_provider in ("azure_text", "text-completion-openai")
+             or family_model.startswith(("azure_text/", "text-completion-openai/"))
+             or terra_gateway_route)
+            and bridge_model in GPT6_PROVIDER_BRIDGE_MODELS
+        )
+        if non_native_gpt6_model or preserved_gpt6_alias:
+            gpt6_model = None
+        is_gpt6_model = gpt6_model is not None
+        is_gpt5_model = self._is_gpt5_model(family_model)
+        if is_gpt5_model or is_gpt6_model:
+            # Use configured reasoning_effort or default to MEDIUM.
+            effort = self._validate_reasoning_effort(self._default_reasoning_effort)
+            lookup_model = _strip_openai_azure_prefixes(
+                family_model.removeprefix("openrouter/")
+            ).removesuffix("_thinking")
+
+            if is_gpt6_model and (
+                effort == ReasoningEffort.MINIMAL.value
+                or (gpt6_model in GPT6_MODELS_WITHOUT_NONE_EFFORT and effort == ReasoningEffort.NONE.value)
+            ):
+                get_logger().info(
+                    f"{gpt6_model} does not support reasoning_effort='{effort}'; using 'low'"
+                )
+                effort = ReasoningEffort.LOW.value
+            elif gpt6_model in GPT6_PROVIDER_BRIDGE_MODELS and request_provider in ("azure", "azure_ai") and (
+                effort == ReasoningEffort.MAX.value
+            ):
+                get_logger().info(f"{gpt6_model} on Azure Chat Completions uses 'xhigh' instead of 'max'")
+                effort = ReasoningEffort.XHIGH.value
+            elif not is_gpt6_model and effort == ReasoningEffort.MAX.value:
+                # 'max' is this project's own alias for "the most reasoning available",
+                # already translated on the Grok and OpenRouter paths. GPT-5.2 and later
+                # name that level 'xhigh'; litellm reports supports_xhigh_reasoning_effort
+                # false for gpt-5 and gpt-5.1, so those are clamped to 'high' instead.
+                # Supported GPT-6 models accept 'max' natively and are handled above.
+                try:
+                    supports_xhigh = litellm.get_model_info(lookup_model).get(
+                        "supports_xhigh_reasoning_effort"
+                    )
+                except Exception:
+                    # An unknown model is not evidence that 'xhigh' is unsupported; keep it.
+                    get_logger().debug(
+                        f"litellm.get_model_info could not resolve model '{lookup_model}'"
+                    )
+                    supports_xhigh = None
+                if supports_xhigh is False:
+                    effort = ReasoningEffort.HIGH.value
+                    get_logger().info(
+                        f"{lookup_model} does not support reasoning_effort='xhigh'; "
+                        "using 'high' for reasoning_effort='max'"
+                    )
+                else:
+                    effort = ReasoningEffort.XHIGH.value
+                    get_logger().info(
+                        "GPT-5 models name their top reasoning level 'xhigh'; "
+                        "using 'xhigh' for reasoning_effort='max'"
+                    )
+            elif not is_gpt6_model and effort == ReasoningEffort.MINIMAL.value:
+                # From LiteLLM 1.102.0 the bundled model map marks 'minimal' unsupported
+                # for gpt-5.1, gpt-5.2, gpt-5.4 and newer base models (bare gpt-5 still
+                # takes it), and litellm raises UnsupportedParamsError for that value. Clamp
+                # to 'low' only when the metadata says so; unknown models keep 'minimal'.
+                # GPT-6 Astra is clamped to 'low' in the first branch.
+                try:
+                    supports_minimal = litellm.get_model_info(lookup_model).get(
+                        "supports_minimal_reasoning_effort"
+                    )
+                except Exception:
+                    get_logger().debug(
+                        f"litellm.get_model_info could not resolve model '{lookup_model}'"
+                    )
+                    supports_minimal = None
+                if supports_minimal is False:
+                    effort = ReasoningEffort.LOW.value
+                    get_logger().info(
+                        f"{lookup_model} does not support reasoning_effort='minimal'; "
+                        "using 'low'"
+                    )
+
+            if openrouter_model:
+                openrouter_reasoning_effort = effort
+            elif (
+                (gpt6_model in GPT6_SOL_TIER_MODELS and effort == ReasoningEffort.XHIGH.value)
+                or (gpt6_model in GPT6_PROVIDER_BRIDGE_MODELS
+                    and request_provider in ("azure", "azure_ai")
+                    and effort == ReasoningEffort.NONE.value)
+            ):
+                # LiteLLM's bundled fallback map lacks these models and rejects xhigh/azure-none.
+                thinking_kwargs_gpt5 = {"extra_body": {"reasoning_effort": effort}}
+            else:
+                thinking_kwargs_gpt5 = {
+                    "reasoning_effort": effort,
+                    "allowed_openai_params": ["reasoning_effort"],
+                }
+            model_family = "GPT-6" if is_gpt6_model else "GPT-5"
+            get_logger().info(f"Using reasoning_effort='{effort}' for {model_family} model")
+        # Currently, some models do not support a separate system and user prompts
+        if self._uses_user_message_only(model) or self._custom_reasoning_model():
+            user = f"{system}\n\n\n{user}"
+            system = ""
+            get_logger().info(f"Using model {model}, combining system and user prompts")
+
+        # Build request kwargs after normalizing the model and messages so credentials and
+        # endpoints can be selected for the provider that will actually receive this call.
+        kwargs = {
+            "model": model,
+            "messages": messages,
+            "timeout": get_settings().config.ai_timeout,
+        }
+        if deployment_id:
+            kwargs["deployment_id"] = deployment_id
+        kwargs.update(provider_request_params)
+
+        # The completion client's own retries (LiteLLM's and the OpenAI SDK's) would multiply
+        # this handler's attempts, so they are always off; config.num_retries applies here.
+        kwargs["num_retries"] = 0
+        kwargs["max_retries"] = 0
+
+        # Add temperature only if the model supports it. Support comes from
+        # litellm's parameter metadata (probed over suffix forms, mirroring the
+        # reasoning_effort gate) and config.no_temperature_models as the operator
+        # override for endpoints litellm does not know or providers that reject
+        # temperature despite the metadata. Adaptive-thinking Claude models
+        # (Opus 4.7/4.8, Opus/Sonnet/Fable 5.x and Haiku 5.5) never receive it, matching the
+        # sampling-parameter removal of _configure_claude_adaptive_thinking.
+        # OpenRouter :nitro/:floor routing shortcuts are ignored for temperature
+        # capability checks; model retains the routed id for the actual request.
+        # The probe receives the api-key-guard-resolved provider so it skips the
+        # probe's own bare-model resolution; the api key snapshot itself is
+        # untouched (see the guard tests).
+        if (
+            not self._custom_reasoning_model()
+            and not any(
+                candidate == no_temp_model or candidate.endswith("/" + no_temp_model)
+                for candidate in (model, capability_model)
+                for no_temp_model in self.no_temperature_models
+            )
+            and not self._model_uses_adaptive_thinking(model)
+            and self._litellm_supports_temperature(
+                capability_model,
+                request_provider or custom_llm_provider or None,
+            )
+        ):
+            # get_logger().info(f"Adding temperature with value {temperature} to model {model}.")
+            kwargs["temperature"] = temperature
+
+        if thinking_kwargs_gpt5:
+            kwargs.update(thinking_kwargs_gpt5)
+        if is_gpt5_model or is_gpt6_model:
+            kwargs.pop('temperature', None)
+
+        reasoning_model = openrouter_model if preserved_gpt6_alias else family_model
+        # Add reasoning_effort if the model supports it. Support comes from
+        # litellm's bundled model metadata (probed over suffix forms so bare,
+        # provider-prefixed, and OpenRouter :nitro/:floor variants all resolve),
+        # the GROK_REASONING_EFFORT_LEVELS registry (source of truth for the Grok
+        # ids, which older bundled maps do not all list), and
+        # config.additional_reasoning_effort_models as the operator escape hatch
+        # for endpoints litellm does not know. Claude models are excluded because
+        # their reasoning is driven by the dedicated
+        # enable_claude_extended/adaptive_thinking settings. Skip supported GPT-5/GPT-6
+        # models here so a config-registered model cannot overwrite the
+        # reasoning_effort normalization of its dedicated branch.
+        reasoning_aliases = (
+            (reasoning_model, reasoning_model.removesuffix("_thinking"))
+            if non_native_gpt6_model and not preserved_gpt6_alias else (reasoning_model,)
+        )
+        terra_reasoning_support = None
+        if non_native_gpt6_model and bridge_model == "gpt-6.1-terra":
+            legacy_completion_route = (
+                request_provider in ("azure_text", "text-completion-openai")
+                or custom_llm_provider in ("azure_text", "text-completion-openai")
+                or (not custom_llm_provider and family_model.startswith((
+                    "azure_text/", "text-completion-openai/",
+                )))
+            )
+            if legacy_completion_route:
+                terra_reasoning_support = False
+            else:
+                routed_alias = (reasoning_model.rsplit(":", 1)[0]
+                                if reasoning_model.endswith(GPT6_OPENROUTER_ROUTING_SUFFIXES)
+                                else reasoning_model)
+                alias_provider = custom_llm_provider or request_provider
+                provider_alias = (
+                    routed_alias if not alias_provider or routed_alias.startswith(f"{alias_provider}/")
+                    else f"{alias_provider}/{routed_alias}"
+                )
+                aliases = (reasoning_model, routed_alias, provider_alias)
+                if alias_provider and not reasoning_model.startswith(f"{alias_provider}/"):
+                    aliases = (provider_alias, *aliases)
+                terra_reasoning_support = False
+                for alias in dict.fromkeys(aliases):
+                    # A gateway's capabilities cannot be inferred from native Terra metadata.
+                    if alias in (
+                        "gpt-6.1-terra", "openai/gpt-6.1-terra", "azure/gpt-6.1-terra",
+                        "azure_ai/gpt-6.1-terra", "openrouter/gpt-6.1-terra",
+                        "openrouter/openai/gpt-6.1-terra",
+                    ):
+                        continue
+                    entry = litellm.model_cost.get(alias)
+                    if isinstance(entry, dict) and "supports_reasoning" in entry:
+                        terra_reasoning_support = entry["supports_reasoning"] is True
+                        break
+        if not (is_gpt5_model or is_gpt6_model) and (
+            self._grok_reasoning_levels_for(reasoning_model) is not None
+            or not (non_native_gpt6_model and bridge_model in GPT6_SOL_TIER_MODELS)
+            and (not preserved_gpt6_alias or terra_reasoning_support is True)
+            and not self._is_claude_family_model(reasoning_model)
+            and (
+                (
+                    self._litellm_supports_reasoning(reasoning_model)
+                    or (
+                        bool(openrouter_model)
+                        and self._openrouter_gemini_supports_reasoning(reasoning_model)
+                    )
+                )
+                if terra_reasoning_support is None else terra_reasoning_support
+            )
+            or any(
+                candidate == m or candidate.endswith("/" + m)
+                for candidate in reasoning_aliases for m in self.additional_reasoning_effort_models
+            )
+        ):
+            config_effort = self._default_reasoning_effort
+            reasoning_effort = self._resolve_reasoning_effort(openrouter_model or model, config_effort)
+
+            if openrouter_model:
+                # LiteLLM rejects top-level reasoning_effort for some OpenRouter
+                # model IDs it does not mark as reasoning-capable; defer to
+                # OpenRouter's unified reasoning object below.
+                openrouter_reasoning_effort = reasoning_effort
+            else:
+                get_logger().info(f"Adding reasoning_effort with value {reasoning_effort} to model {model}.")
+                kwargs["reasoning_effort"] = reasoning_effort
+                if non_native_gpt6_model and bridge_model == "gpt-6.1-terra":
+                    kwargs.pop("temperature", None)
+                # Whitelist reasoning_effort through allowed_openai_params when
+                # LiteLLM omits it from the params it reports for unknown or
+                # OpenAI-compatible gateway-prefixed model IDs. Merge into any
+                # existing allowed_openai_params instead of overwriting it.
+                try:
+                    supported_params = litellm.get_supported_openai_params(
+                        model=model,
+                        custom_llm_provider=custom_llm_provider or None,
+                    ) or []
+                except Exception:
+                    supported_params = []
+                if "reasoning_effort" not in supported_params:
+                    allowed_params = kwargs.get("allowed_openai_params") or []
+                    if "reasoning_effort" not in allowed_params:
+                        kwargs["allowed_openai_params"] = [*allowed_params, "reasoning_effort"]
+
+        # https://docs.anthropic.com/en/docs/build-with-claude/extended-thinking
+        adaptive_thinking_enabled = self._claude_thinking_controls["enable_claude_adaptive_thinking"]
+        extended_thinking_enabled = self._claude_thinking_controls["enable_claude_extended_thinking"]
+        claude_thinking_mode = self._claude_thinking_mode(model)
+        if claude_thinking_mode == "adaptive":
+            kwargs = self._configure_claude_adaptive_thinking(model, kwargs)
+        elif claude_thinking_mode == "extended":
+            kwargs = self._configure_claude_extended_thinking(model, kwargs)
+        elif claude_thinking_mode == "unsupported_extended":
+            get_logger().warning(
+                f"Skipping extended thinking for {model}: adaptive-only models reject "
+                f"budget_tokens. Enable config.enable_claude_adaptive_thinking instead."
+            )
+        elif adaptive_thinking_enabled or extended_thinking_enabled:
+            message = (
+                f"No thinking configuration applied for model {model}: adaptive thinking "
+                f"requires a recognized claude 5 model name in the id and extended "
+                f"thinking requires exact membership in claude_extended_thinking_models."
+            )
+            if "arn:aws:bedrock:" in model:
+                message += (
+                    " For a Bedrock inference profile, add the ARN to "
+                    "config.claude_adaptive_thinking_models_override."
+                )
+            get_logger().warning(message)
+
+        # Optional output token limit; 0 = unset. Without max_tokens some
+        # providers apply a low service-side default (Bedrock Converse: 4096,
+        # which reasoning can fully consume, returning empty content).
+        # setdefault keeps the extended-thinking limit authoritative.
+        max_output_tokens = self._resolve_output_token_limit(model, openrouter_model)
+        if max_output_tokens > 0:
+            output_limit_provider = (
+                custom_llm_provider
+                if custom_llm_provider in ("azure_text", "text-completion-openai")
+                else request_provider
+            )
+            kwargs.setdefault(
+                "max_tokens" if terra_gateway_route else self._output_token_limit_param(
+                    capability_model, output_limit_provider
+                ), max_output_tokens
+            )
+
+        if _as_bool_setting(
+            get_settings().litellm.get("enable_callbacks", False), setting_name="LITELLM.ENABLE_CALLBACKS"
+        ):
+            kwargs = self.add_litellm_callbacks(kwargs)
+
+        seed = self._configured_seed()
+        if temperature > 0 and seed >= 0:
+            raise ValueError(f"Seed ({seed}) is not supported with temperature ({temperature}) > 0")
+        elif seed >= 0:
+            get_logger().info(f"Using fixed seed of {seed}")
+            kwargs["seed"] = seed
+
+        if self.repetition_penalty:
+            kwargs["repetition_penalty"] = self.repetition_penalty
+
+        # Support for custom OpenAI body fields (e.g., Flex Processing)
+        kwargs = _process_litellm_extra_body(kwargs)
+
+        # Optional provider-side request attribution: when config.add_user_to_requests
+        # is enabled, send the current command and PR URL in the OpenAI-compatible
+        # "user" field, so provider logs and usage exports can be attributed to a
+        # specific PR without timestamp correlation (OpenRouter shows it as
+        # "external_user" and includes it in the activity export). Disabled by
+        # default: it shares request-attribution data with the model provider.
+        if _as_bool_setting(
+            get_settings().config.get("add_user_to_requests", False),
+            setting_name="CONFIG.ADD_USER_TO_REQUESTS",
+        ):
+            request_user = self._get_request_user_field()
+            if request_user:
+                if openrouter_model:
+                    # LiteLLM's OpenRouter transformation does not forward the
+                    # standard "user" parameter; extra_body reaches the
+                    # OpenAI-compatible request body verbatim.
+                    user_extra_body = kwargs.get("extra_body") or {}
+                    user_extra_body["user"] = request_user
+                    kwargs["extra_body"] = user_extra_body
+                else:
+                    user_param_provider = (
+                        custom_llm_provider
+                        or self._resolve_request_transport_provider(routed_model)
+                        or request_provider
+                        or None
+                    )
+                    user_param_model = (
+                        model.removeprefix(f"{user_param_provider}/")
+                        if user_param_provider and model.startswith(f"{user_param_provider}/")
+                        else model
+                    )
+                    try:
+                        supported_params = litellm.get_supported_openai_params(
+                            model=user_param_model,
+                            custom_llm_provider=user_param_provider,
+                        ) or []
+                    except Exception:
+                        supported_params = []
+                    if "user" in supported_params:
+                        kwargs["user"] = request_user
+                    else:
+                        # Providers whose parameter mapping does not accept "user"
+                        # (e.g. gemini, deepseek) would reject the request when
+                        # litellm.drop_params is off: skip the field instead of
+                        # breaking the call.
+                        get_logger().debug(
+                            f"add_user_to_requests: user field unsupported for {model}, skipped")
+
+        # Anthropic prompt caching via LiteLLM's cache_control_injection_points. The value
+        # is validated before the try/except (see above) so a malformed config surfaces as
+        # a ValueError instead of being retried. The kwarg is Anthropic-specific (Claude via
+        # the Anthropic API, Bedrock or Vertex), so gate the forwarding on the model to
+        # avoid passing an unsupported param to other providers when litellm.drop_params is
+        # off. The pre-call warning runs for every configured model instead, so an operator
+        # who misconfigures an aliased or non-Anthropic model gets a signal rather than a
+        # silently skipped debug line. setdefault guards against overwriting a value already
+        # merged into kwargs.
+        if cache_control_injection_points:
+            if self._is_claude_model(model):
+                kwargs.setdefault("cache_control_injection_points", cache_control_injection_points)
+            self._warn_prompt_cache_conditions(
+                model, system, user, cache_control_injection_points, request_provider=request_provider
+            )
+
+        # Classic `bedrock/` calls use model_id for Bedrock Runtime inference profiles.
+        # Bedrock Mantle uses Projects, so `bedrock_mantle/` intentionally omits it.
+        bedrock_model_id = self._bedrock_model_id_for(model)
+        if bedrock_model_id and request_provider == "bedrock":
+            kwargs["model_id"] = bedrock_model_id
+            get_logger().info(f"Using Bedrock custom inference profile: {bedrock_model_id}")
+
+        if bedrock_guardrail_config:
+            if request_provider == "bedrock":
+                kwargs["guardrailConfig"] = bedrock_guardrail_config
+            else:
+                get_logger().debug(
+                    f"Bedrock guardrail configured but not applied: {model} is not a Bedrock model"
+                )
+
+        # OpenRouter provider routing, reasoning control and output cap.
+        # Registered reasoning models inherit config.reasoning_effort when
+        # no OpenRouter-specific effort or token budget is configured.
+        if openrouter_model:
+            kwargs = self._apply_openrouter_request_controls(
+                openrouter_model,
+                kwargs,
+                openrouter_reasoning_effort,
+            )
+
+        # Optional fixed provider override, so a raw hosted model id reaches the
+        # provider unchanged instead of being rewritten by LiteLLM's prefix inference.
+        if custom_llm_provider:
+            kwargs["custom_llm_provider"] = custom_llm_provider
+        return kwargs, system, user
+
     @retry(
         retry=retry_if_exception(_should_retry_same_model),
         stop=_stop_same_model_retries,
@@ -3299,443 +3764,20 @@ class LiteLLMAIHandler(BaseAiHandler):
                 # Azure mode rewrites only OpenAI models. Explicit non-OpenAI provider
                 # prefixes must remain intact in multi-provider configurations.
                 model = completion_model
-                openrouter_model = self._canonical_openrouter_model(model, request_provider)
-                family_model = openrouter_model.rsplit(":", 1)[0] if openrouter_model else model
-                capability_model = (
-                    family_model
-                    if openrouter_model and openrouter_model.endswith((":nitro", ":floor"))
-                    else openrouter_model or model
-                )
-                normalized_system, user = self.normalize_request_prompts(model, system, user)
-                if normalized_system != system:
-                    get_logger().warning(
-                        "Empty system prompt for claude model. Adding a newline character to prevent OpenAI API error.")
-                system = normalized_system
-                messages = self.build_request_messages(
+                kwargs, system, user = self._build_request_kwargs(
                     model,
                     system,
                     user,
-                    image_path=img_path,
+                    temperature,
+                    img_path,
+                    routed_model=routed_model,
+                    request_provider=request_provider,
+                    custom_llm_provider=custom_llm_provider,
+                    deployment_id=deployment_id,
+                    provider_request_params=provider_request_params,
+                    cache_control_injection_points=cache_control_injection_points,
+                    bedrock_guardrail_config=bedrock_guardrail_config,
                 )
-                self._split_system_prompt_for_skills_cache(messages, model, cache_control_injection_points)
-
-                thinking_kwargs_gpt5 = None
-                openrouter_reasoning_effort = None
-                # Detect GPT-5 family regardless of provider prefix(es) on the model name.
-                # Users sometimes put a provider prefix in config (e.g. "openai/gpt-5.1-codex-max"),
-                # and Azure mode auto-prepends "azure/", which together can produce stacked prefixes
-                # like "azure/openai/gpt-5...". Without normalization the GPT-5 path is skipped and
-                # litellm rejects the request with UnsupportedParamsError for temperature=0.2.
-                gpt6_model = self._gpt6_model_name(family_model.removeprefix("openrouter/"))
-                preserved_gpt6_alias = (
-                    bool(openrouter_model) and family_model.endswith("_thinking")
-                    and gpt6_model in GPT6_PROVIDER_BRIDGE_MODELS
-                )
-                bridge_model = gpt6_model or family_model.rsplit("/", 1)[-1].removesuffix("_thinking")
-                terra_gateway_route = self._is_custom_terra_gateway(family_model, custom_llm_provider)
-                non_native_gpt6_model = (
-                    (request_provider not in ("openai", "azure", "azure_ai", "openrouter")
-                     or custom_llm_provider in ("azure_text", "text-completion-openai")
-                     or family_model.startswith(("azure_text/", "text-completion-openai/"))
-                     or terra_gateway_route)
-                    and bridge_model in GPT6_PROVIDER_BRIDGE_MODELS
-                )
-                if non_native_gpt6_model or preserved_gpt6_alias:
-                    gpt6_model = None
-                is_gpt6_model = gpt6_model is not None
-                is_gpt5_model = self._is_gpt5_model(family_model)
-                if is_gpt5_model or is_gpt6_model:
-                    # Use configured reasoning_effort or default to MEDIUM.
-                    effort = self._validate_reasoning_effort(self._default_reasoning_effort)
-                    lookup_model = _strip_openai_azure_prefixes(
-                        family_model.removeprefix("openrouter/")
-                    ).removesuffix("_thinking")
-
-                    if is_gpt6_model and (
-                        effort == ReasoningEffort.MINIMAL.value
-                        or (gpt6_model in GPT6_MODELS_WITHOUT_NONE_EFFORT and effort == ReasoningEffort.NONE.value)
-                    ):
-                        get_logger().info(
-                            f"{gpt6_model} does not support reasoning_effort='{effort}'; using 'low'"
-                        )
-                        effort = ReasoningEffort.LOW.value
-                    elif gpt6_model in GPT6_PROVIDER_BRIDGE_MODELS and request_provider in ("azure", "azure_ai") and (
-                        effort == ReasoningEffort.MAX.value
-                    ):
-                        get_logger().info(f"{gpt6_model} on Azure Chat Completions uses 'xhigh' instead of 'max'")
-                        effort = ReasoningEffort.XHIGH.value
-                    elif not is_gpt6_model and effort == ReasoningEffort.MAX.value:
-                        # 'max' is this project's own alias for "the most reasoning available",
-                        # already translated on the Grok and OpenRouter paths. GPT-5.2 and later
-                        # name that level 'xhigh'; litellm reports supports_xhigh_reasoning_effort
-                        # false for gpt-5 and gpt-5.1, so those are clamped to 'high' instead.
-                        # Supported GPT-6 models accept 'max' natively and are handled above.
-                        try:
-                            supports_xhigh = litellm.get_model_info(lookup_model).get(
-                                "supports_xhigh_reasoning_effort"
-                            )
-                        except Exception:
-                            # An unknown model is not evidence that 'xhigh' is unsupported; keep it.
-                            get_logger().debug(
-                                f"litellm.get_model_info could not resolve model '{lookup_model}'"
-                            )
-                            supports_xhigh = None
-                        if supports_xhigh is False:
-                            effort = ReasoningEffort.HIGH.value
-                            get_logger().info(
-                                f"{lookup_model} does not support reasoning_effort='xhigh'; "
-                                "using 'high' for reasoning_effort='max'"
-                            )
-                        else:
-                            effort = ReasoningEffort.XHIGH.value
-                            get_logger().info(
-                                "GPT-5 models name their top reasoning level 'xhigh'; "
-                                "using 'xhigh' for reasoning_effort='max'"
-                            )
-                    elif not is_gpt6_model and effort == ReasoningEffort.MINIMAL.value:
-                        # From LiteLLM 1.102.0 the bundled model map marks 'minimal' unsupported
-                        # for gpt-5.1, gpt-5.2, gpt-5.4 and newer base models (bare gpt-5 still
-                        # takes it), and litellm raises UnsupportedParamsError for that value. Clamp
-                        # to 'low' only when the metadata says so; unknown models keep 'minimal'.
-                        # GPT-6 Astra is clamped to 'low' in the first branch.
-                        try:
-                            supports_minimal = litellm.get_model_info(lookup_model).get(
-                                "supports_minimal_reasoning_effort"
-                            )
-                        except Exception:
-                            get_logger().debug(
-                                f"litellm.get_model_info could not resolve model '{lookup_model}'"
-                            )
-                            supports_minimal = None
-                        if supports_minimal is False:
-                            effort = ReasoningEffort.LOW.value
-                            get_logger().info(
-                                f"{lookup_model} does not support reasoning_effort='minimal'; "
-                                "using 'low'"
-                            )
-
-                    if openrouter_model:
-                        openrouter_reasoning_effort = effort
-                    elif (
-                        (gpt6_model in GPT6_SOL_TIER_MODELS and effort == ReasoningEffort.XHIGH.value)
-                        or (gpt6_model in GPT6_PROVIDER_BRIDGE_MODELS
-                            and request_provider in ("azure", "azure_ai")
-                            and effort == ReasoningEffort.NONE.value)
-                    ):
-                        # LiteLLM's bundled fallback map lacks these models and rejects xhigh/azure-none.
-                        thinking_kwargs_gpt5 = {"extra_body": {"reasoning_effort": effort}}
-                    else:
-                        thinking_kwargs_gpt5 = {
-                            "reasoning_effort": effort,
-                            "allowed_openai_params": ["reasoning_effort"],
-                        }
-                    model_family = "GPT-6" if is_gpt6_model else "GPT-5"
-                    get_logger().info(f"Using reasoning_effort='{effort}' for {model_family} model")
-                # Currently, some models do not support a separate system and user prompts
-                if self._uses_user_message_only(model) or self._custom_reasoning_model():
-                    user = f"{system}\n\n\n{user}"
-                    system = ""
-                    get_logger().info(f"Using model {model}, combining system and user prompts")
-
-                # Build request kwargs after normalizing the model and messages so credentials and
-                # endpoints can be selected for the provider that will actually receive this call.
-                kwargs = {
-                    "model": model,
-                    "messages": messages,
-                    "timeout": get_settings().config.ai_timeout,
-                }
-                if deployment_id:
-                    kwargs["deployment_id"] = deployment_id
-                kwargs.update(provider_request_params)
-
-                # The completion client's own retries (LiteLLM's and the OpenAI SDK's) would multiply
-                # this handler's attempts, so they are always off; config.num_retries applies here.
-                kwargs["num_retries"] = 0
-                kwargs["max_retries"] = 0
-
-                # Add temperature only if the model supports it. Support comes from
-                # litellm's parameter metadata (probed over suffix forms, mirroring the
-                # reasoning_effort gate) and config.no_temperature_models as the operator
-                # override for endpoints litellm does not know or providers that reject
-                # temperature despite the metadata. Adaptive-thinking Claude models
-                # (Opus 4.7/4.8, Opus/Sonnet/Fable 5.x and Haiku 5.5) never receive it, matching the
-                # sampling-parameter removal of _configure_claude_adaptive_thinking.
-                # OpenRouter :nitro/:floor routing shortcuts are ignored for temperature
-                # capability checks; model retains the routed id for the actual request.
-                # The probe receives the api-key-guard-resolved provider so it skips the
-                # probe's own bare-model resolution; the api key snapshot itself is
-                # untouched (see the guard tests).
-                if (
-                    not self._custom_reasoning_model()
-                    and not any(
-                        candidate == no_temp_model or candidate.endswith("/" + no_temp_model)
-                        for candidate in (model, capability_model)
-                        for no_temp_model in self.no_temperature_models
-                    )
-                    and not self._model_uses_adaptive_thinking(model)
-                    and self._litellm_supports_temperature(
-                        capability_model,
-                        request_provider or custom_llm_provider or None,
-                    )
-                ):
-                    # get_logger().info(f"Adding temperature with value {temperature} to model {model}.")
-                    kwargs["temperature"] = temperature
-
-                if thinking_kwargs_gpt5:
-                    kwargs.update(thinking_kwargs_gpt5)
-                if is_gpt5_model or is_gpt6_model:
-                    kwargs.pop('temperature', None)
-
-                reasoning_model = openrouter_model if preserved_gpt6_alias else family_model
-                # Add reasoning_effort if the model supports it. Support comes from
-                # litellm's bundled model metadata (probed over suffix forms so bare,
-                # provider-prefixed, and OpenRouter :nitro/:floor variants all resolve),
-                # the GROK_REASONING_EFFORT_LEVELS registry (source of truth for the Grok
-                # ids, which older bundled maps do not all list), and
-                # config.additional_reasoning_effort_models as the operator escape hatch
-                # for endpoints litellm does not know. Claude models are excluded because
-                # their reasoning is driven by the dedicated
-                # enable_claude_extended/adaptive_thinking settings. Skip supported GPT-5/GPT-6
-                # models here so a config-registered model cannot overwrite the
-                # reasoning_effort normalization of its dedicated branch.
-                reasoning_aliases = (
-                    (reasoning_model, reasoning_model.removesuffix("_thinking"))
-                    if non_native_gpt6_model and not preserved_gpt6_alias else (reasoning_model,)
-                )
-                terra_reasoning_support = None
-                if non_native_gpt6_model and bridge_model == "gpt-6.1-terra":
-                    legacy_completion_route = (
-                        request_provider in ("azure_text", "text-completion-openai")
-                        or custom_llm_provider in ("azure_text", "text-completion-openai")
-                        or (not custom_llm_provider and family_model.startswith((
-                            "azure_text/", "text-completion-openai/",
-                        )))
-                    )
-                    if legacy_completion_route:
-                        terra_reasoning_support = False
-                    else:
-                        routed_alias = (reasoning_model.rsplit(":", 1)[0]
-                                        if reasoning_model.endswith(GPT6_OPENROUTER_ROUTING_SUFFIXES)
-                                        else reasoning_model)
-                        alias_provider = custom_llm_provider or request_provider
-                        provider_alias = (
-                            routed_alias if not alias_provider or routed_alias.startswith(f"{alias_provider}/")
-                            else f"{alias_provider}/{routed_alias}"
-                        )
-                        aliases = (reasoning_model, routed_alias, provider_alias)
-                        if alias_provider and not reasoning_model.startswith(f"{alias_provider}/"):
-                            aliases = (provider_alias, *aliases)
-                        terra_reasoning_support = False
-                        for alias in dict.fromkeys(aliases):
-                            # A gateway's capabilities cannot be inferred from native Terra metadata.
-                            if alias in (
-                                "gpt-6.1-terra", "openai/gpt-6.1-terra", "azure/gpt-6.1-terra",
-                                "azure_ai/gpt-6.1-terra", "openrouter/gpt-6.1-terra",
-                                "openrouter/openai/gpt-6.1-terra",
-                            ):
-                                continue
-                            entry = litellm.model_cost.get(alias)
-                            if isinstance(entry, dict) and "supports_reasoning" in entry:
-                                terra_reasoning_support = entry["supports_reasoning"] is True
-                                break
-                if not (is_gpt5_model or is_gpt6_model) and (
-                    self._grok_reasoning_levels_for(reasoning_model) is not None
-                    or not (non_native_gpt6_model and bridge_model in GPT6_SOL_TIER_MODELS)
-                    and (not preserved_gpt6_alias or terra_reasoning_support is True)
-                    and not self._is_claude_family_model(reasoning_model)
-                    and (
-                        (
-                            self._litellm_supports_reasoning(reasoning_model)
-                            or (
-                                bool(openrouter_model)
-                                and self._openrouter_gemini_supports_reasoning(reasoning_model)
-                            )
-                        )
-                        if terra_reasoning_support is None else terra_reasoning_support
-                    )
-                    or any(
-                        candidate == m or candidate.endswith("/" + m)
-                        for candidate in reasoning_aliases for m in self.additional_reasoning_effort_models
-                    )
-                ):
-                    config_effort = self._default_reasoning_effort
-                    reasoning_effort = self._resolve_reasoning_effort(openrouter_model or model, config_effort)
-
-                    if openrouter_model:
-                        # LiteLLM rejects top-level reasoning_effort for some OpenRouter
-                        # model IDs it does not mark as reasoning-capable; defer to
-                        # OpenRouter's unified reasoning object below.
-                        openrouter_reasoning_effort = reasoning_effort
-                    else:
-                        get_logger().info(f"Adding reasoning_effort with value {reasoning_effort} to model {model}.")
-                        kwargs["reasoning_effort"] = reasoning_effort
-                        if non_native_gpt6_model and bridge_model == "gpt-6.1-terra":
-                            kwargs.pop("temperature", None)
-                        # Whitelist reasoning_effort through allowed_openai_params when
-                        # LiteLLM omits it from the params it reports for unknown or
-                        # OpenAI-compatible gateway-prefixed model IDs. Merge into any
-                        # existing allowed_openai_params instead of overwriting it.
-                        try:
-                            supported_params = litellm.get_supported_openai_params(
-                                model=model,
-                                custom_llm_provider=custom_llm_provider or None,
-                            ) or []
-                        except Exception:
-                            supported_params = []
-                        if "reasoning_effort" not in supported_params:
-                            allowed_params = kwargs.get("allowed_openai_params") or []
-                            if "reasoning_effort" not in allowed_params:
-                                kwargs["allowed_openai_params"] = [*allowed_params, "reasoning_effort"]
-
-                # https://docs.anthropic.com/en/docs/build-with-claude/extended-thinking
-                adaptive_thinking_enabled = self._claude_thinking_controls["enable_claude_adaptive_thinking"]
-                extended_thinking_enabled = self._claude_thinking_controls["enable_claude_extended_thinking"]
-                claude_thinking_mode = self._claude_thinking_mode(model)
-                if claude_thinking_mode == "adaptive":
-                    kwargs = self._configure_claude_adaptive_thinking(model, kwargs)
-                elif claude_thinking_mode == "extended":
-                    kwargs = self._configure_claude_extended_thinking(model, kwargs)
-                elif claude_thinking_mode == "unsupported_extended":
-                    get_logger().warning(
-                        f"Skipping extended thinking for {model}: adaptive-only models reject "
-                        f"budget_tokens. Enable config.enable_claude_adaptive_thinking instead."
-                    )
-                elif adaptive_thinking_enabled or extended_thinking_enabled:
-                    message = (
-                        f"No thinking configuration applied for model {model}: adaptive thinking "
-                        f"requires a recognized claude 5 model name in the id and extended "
-                        f"thinking requires exact membership in claude_extended_thinking_models."
-                    )
-                    if "arn:aws:bedrock:" in model:
-                        message += (
-                            " For a Bedrock inference profile, add the ARN to "
-                            "config.claude_adaptive_thinking_models_override."
-                        )
-                    get_logger().warning(message)
-
-                # Optional output token limit; 0 = unset. Without max_tokens some
-                # providers apply a low service-side default (Bedrock Converse: 4096,
-                # which reasoning can fully consume, returning empty content).
-                # setdefault keeps the extended-thinking limit authoritative.
-                max_output_tokens = self._resolve_output_token_limit(model, openrouter_model)
-                if max_output_tokens > 0:
-                    output_limit_provider = (
-                        custom_llm_provider
-                        if custom_llm_provider in ("azure_text", "text-completion-openai")
-                        else request_provider
-                    )
-                    kwargs.setdefault(
-                        "max_tokens" if terra_gateway_route else self._output_token_limit_param(
-                            capability_model, output_limit_provider
-                        ), max_output_tokens
-                    )
-
-                if _as_bool_setting(
-                    get_settings().litellm.get("enable_callbacks", False), setting_name="LITELLM.ENABLE_CALLBACKS"
-                ):
-                    kwargs = self.add_litellm_callbacks(kwargs)
-
-                seed = self._configured_seed()
-                if temperature > 0 and seed >= 0:
-                    raise ValueError(f"Seed ({seed}) is not supported with temperature ({temperature}) > 0")
-                elif seed >= 0:
-                    get_logger().info(f"Using fixed seed of {seed}")
-                    kwargs["seed"] = seed
-
-                if self.repetition_penalty:
-                    kwargs["repetition_penalty"] = self.repetition_penalty
-
-                # Support for custom OpenAI body fields (e.g., Flex Processing)
-                kwargs = _process_litellm_extra_body(kwargs)
-
-                # Optional provider-side request attribution: when config.add_user_to_requests
-                # is enabled, send the current command and PR URL in the OpenAI-compatible
-                # "user" field, so provider logs and usage exports can be attributed to a
-                # specific PR without timestamp correlation (OpenRouter shows it as
-                # "external_user" and includes it in the activity export). Disabled by
-                # default: it shares request-attribution data with the model provider.
-                if _as_bool_setting(
-                    get_settings().config.get("add_user_to_requests", False),
-                    setting_name="CONFIG.ADD_USER_TO_REQUESTS",
-                ):
-                    request_user = self._get_request_user_field()
-                    if request_user:
-                        if openrouter_model:
-                            # LiteLLM's OpenRouter transformation does not forward the
-                            # standard "user" parameter; extra_body reaches the
-                            # OpenAI-compatible request body verbatim.
-                            user_extra_body = kwargs.get("extra_body") or {}
-                            user_extra_body["user"] = request_user
-                            kwargs["extra_body"] = user_extra_body
-                        else:
-                            user_param_provider = (
-                                custom_llm_provider
-                                or self._resolve_request_transport_provider(routed_model)
-                                or request_provider
-                                or None
-                            )
-                            user_param_model = (
-                                model.removeprefix(f"{user_param_provider}/")
-                                if user_param_provider and model.startswith(f"{user_param_provider}/")
-                                else model
-                            )
-                            try:
-                                supported_params = litellm.get_supported_openai_params(
-                                    model=user_param_model,
-                                    custom_llm_provider=user_param_provider,
-                                ) or []
-                            except Exception:
-                                supported_params = []
-                            if "user" in supported_params:
-                                kwargs["user"] = request_user
-                            else:
-                                # Providers whose parameter mapping does not accept "user"
-                                # (e.g. gemini, deepseek) would reject the request when
-                                # litellm.drop_params is off: skip the field instead of
-                                # breaking the call.
-                                get_logger().debug(
-                                    f"add_user_to_requests: user field unsupported for {model}, skipped")
-
-                # Anthropic prompt caching via LiteLLM's cache_control_injection_points. The value
-                # is validated before the try/except (see above) so a malformed config surfaces as
-                # a ValueError instead of being retried. The kwarg is Anthropic-specific (Claude via
-                # the Anthropic API, Bedrock or Vertex), so gate the forwarding on the model to
-                # avoid passing an unsupported param to other providers when litellm.drop_params is
-                # off. The pre-call warning runs for every configured model instead, so an operator
-                # who misconfigures an aliased or non-Anthropic model gets a signal rather than a
-                # silently skipped debug line. setdefault guards against overwriting a value already
-                # merged into kwargs.
-                if cache_control_injection_points:
-                    if self._is_claude_model(model):
-                        kwargs.setdefault("cache_control_injection_points", cache_control_injection_points)
-                    self._warn_prompt_cache_conditions(
-                        model, system, user, cache_control_injection_points, request_provider=request_provider
-                    )
-
-                # Classic `bedrock/` calls use model_id for Bedrock Runtime inference profiles.
-                # Bedrock Mantle uses Projects, so `bedrock_mantle/` intentionally omits it.
-                bedrock_model_id = self._bedrock_model_id_for(model)
-                if bedrock_model_id and request_provider == "bedrock":
-                    kwargs["model_id"] = bedrock_model_id
-                    get_logger().info(f"Using Bedrock custom inference profile: {bedrock_model_id}")
-
-                if bedrock_guardrail_config:
-                    if request_provider == "bedrock":
-                        kwargs["guardrailConfig"] = bedrock_guardrail_config
-                    else:
-                        get_logger().debug(
-                            f"Bedrock guardrail configured but not applied: {model} is not a Bedrock model"
-                        )
-
-                # OpenRouter provider routing, reasoning control and output cap.
-                # Registered reasoning models inherit config.reasoning_effort when
-                # no OpenRouter-specific effort or token budget is configured.
-                if openrouter_model:
-                    kwargs = self._apply_openrouter_request_controls(
-                        openrouter_model,
-                        kwargs,
-                        openrouter_reasoning_effort,
-                    )
 
                 if not hide_message_logs:
                     get_logger().debug("Prompts", artifact={"system": system, "user": user})
@@ -3743,11 +3785,6 @@ class LiteLLMAIHandler(BaseAiHandler):
                     if get_verbosity_level() >= 2:
                         get_logger().info(f"\nSystem prompt:\n{system}")
                         get_logger().info(f"\nUser prompt:\n{user}")
-
-                # Optional fixed provider override, so a raw hosted model id reaches the
-                # provider unchanged instead of being rewritten by LiteLLM's prefix inference.
-                if custom_llm_provider:
-                    kwargs["custom_llm_provider"] = custom_llm_provider
 
                 # Get completion with automatic streaming detection
                 resp, finish_reason, response_obj = await self._get_completion(
