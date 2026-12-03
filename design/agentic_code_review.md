@@ -525,7 +525,13 @@ clear win.
 - Open item 1 is verified: `litellm.stream_chunk_builder` in litellm 1.110.1 reassembles streamed tool calls
   (including split argument fragments) and usage. Open item 5 is settled for v1: GitHub and GitLab only.
 - Not yet verified against a real host: open item 4 (SHA fetch acceptance); the ref fallback covers a refusal.
-- `code_search` needs `rg`, which arrives with the image work in **D**; until then it is simply not registered.
+- **D**, image part, is done: `docker/Dockerfile` has an `agentic_tools` stage that installs the official ripgrep
+  16.0.0 (static musl) and codegraph 1.6.7 release builds for amd64 and arm64, pinned by version and SHA-256, and
+  `github_app_agentic` / `gitlab_webhook_agentic` targets that add them under `/opt/agentic/bin` with
+  `CODEGRAPH_TELEMETRY=0` and `DO_NOT_TRACK=1`. Default images are unchanged. Open item 2, first half: codegraph
+  publishes linux arm64 and x64 bundles with its own Node runtime; they need glibc >= 2.34, libstdc++ and libgcc_s,
+  which the Debian base has. Still open: the codegraph explorer tools and seed, the Linux memory/time measurement on
+  a large repo, and the sre-gitops/ECR items.
 
 ## Open items to verify before PR C/D
 

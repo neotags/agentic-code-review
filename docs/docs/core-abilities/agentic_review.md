@@ -53,6 +53,21 @@ for every commit.
 `code_search` needs the `rg` binary on `PATH`; without it the tool is not offered. The checkout and the model calls
 add latency before the review call, and the review still has to finish within the server's worker timeout.
 
+### Docker images
+
+The `github_app_agentic` and `gitlab_webhook_agentic` targets of `docker/Dockerfile` are the `github_app` and
+`gitlab_webhook` images plus [ripgrep](https://github.com/BurntSushi/ripgrep) and
+[codegraph](https://github.com/colbymchenry/codegraph) under `/opt/agentic/bin`, with codegraph telemetry turned off.
+Both are official release builds for `linux/amd64` and `linux/arm64`, pinned by version and SHA-256. codegraph adds
+about 300 MB, so the default images do not include them.
+
+```bash
+docker build -f docker/Dockerfile --target github_app_agentic -t pr-agent:github_app_agentic .
+```
+
+Clones are written to the system temporary directory, so give the container a size-limited volume there (for
+example a Kubernetes `emptyDir` with `sizeLimit` mounted at `/tmp`).
+
 ## How the block is used
 
 - Files are kept or dropped whole, never cut part-way, and explorer notes are cut at a line boundary. For each model

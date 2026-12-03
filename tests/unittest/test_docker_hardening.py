@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SERVICE_TARGETS = (
     "github_app", "bitbucket_app", "bitbucket_server_webhook", "github_polling",
     "gitlab_webhook", "azure_devops_webhook", "gitea_app", "mosaico_agent",
+    "github_app_agentic", "gitlab_webhook_agentic",
 )
 
 
@@ -51,3 +52,40 @@ def test_dockerignore_lists_both_supported_secret_files(folder):
     patterns = (ROOT / ".dockerignore").read_text().splitlines()
     assert f"pr_agent/{folder}/.secrets.toml" in patterns
     assert f"pr_agent/{folder}/.secrets_template.toml" not in patterns
+
+
+def _stage(name):
+    content = (ROOT / "docker/Dockerfile").read_text()
+    match = re.search(rf"^FROM \S+ AS {name}\n(.*?)(?=^FROM |\Z)", content, re.MULTILINE | re.DOTALL)
+    assert match, name
+    return match.group(1)
+
+
+def test_agentic_tools_are_version_and_checksum_pinned():
+    """Release downloads for the agentic explorer are pinned and verified for every built architecture."""
+    stage = _stage("agentic_tools")
+    for tool in ("RIPGREP", "CODEGRAPH"):
+        assert re.search(rf"^ARG {tool}_VERSION=\d+\.\d+\.\d+$", stage, re.MULTILINE)
+        for arch in ("AMD64", "ARM64"):
+            assert re.search(rf"^ARG {tool}_SHA256_{arch}=[0-9a-f]{{64}}$", stage, re.MULTILINE)
+    downloads = re.findall(r"curl [^;]*-o (\S+)", stage)
+    assert sorted(downloads) == ["/tmp/codegraph.tar.gz", "/tmp/rg.tar.gz"]
+    for path in downloads:
+        # The download command is immediately followed by a checksum check of the same file.
+        check = r'[^;]*;[\s\\]*echo "\$\{\w+\}  ' + re.escape(path) + r'" \| sha256sum -c -;'
+        assert re.search(re.escape(f"-o {path}") + check, stage), path
+    assert "--proto '=https'" in stage and "exit 1" in stage
+
+
+@pytest.mark.parametrize("target", ("github_app_agentic", "gitlab_webhook_agentic"))
+def test_agentic_targets_get_tools_with_telemetry_off(target):
+    content = (ROOT / "docker/Dockerfile").read_text()
+    assert re.search(rf"^FROM service_agentic AS {target}$", content, re.MULTILINE)
+    service = _stage("service_agentic")
+    assert "COPY --from=agentic_tools /opt/agentic /opt/agentic" in service
+    assert "/opt/agentic/bin:$PATH" in service and "CODEGRAPH_TELEMETRY=0" in service
+
+
+def test_default_service_images_do_not_carry_agentic_tools():
+    for target in ("github_app", "gitlab_webhook"):
+        assert "agentic" not in _stage(target)

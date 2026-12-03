@@ -16,7 +16,7 @@ def child_env(home: str) -> dict:
     """Minimal environment for tool subprocesses (rg, git ls-files)."""
     env = {key: os.environ[key] for key in _PASSTHROUGH if key in os.environ}
     env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
-    env.update({"HOME": home, "XDG_CONFIG_HOME": home, "CODEGRAPH_TELEMETRY": "0"})
+    env.update({"HOME": home, "XDG_CONFIG_HOME": home, "CODEGRAPH_TELEMETRY": "0", "DO_NOT_TRACK": "1"})
     return env
 
 
