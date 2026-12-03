@@ -161,6 +161,18 @@ See [Configuration options](../usage-guide/configuration_options.md#global-confi
 | `description_issue_regex` | "" | Configure a regex replacing bare #N references, with exactly one capturing group for an ASCII issue number. Leave empty for default matching (up to six digits); fall back with a warning on invalid patterns. Set the custom digit limit in the pattern; use only integer-parseable captures. Keep full URLs and owner/repo#N references. Use TOML literal quotes to preserve backslashes, e.g. description_issue_regex = '(?i)(?:fixes\|closes\|resolves)\s+#(\d+)' |
 
 
+## `[agentic_review]` {#agentic_review}
+
+See [Agentic review context](../core-abilities/agentic_review.md).
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `enabled` | false | adds an agent_context block to /review; a repo may set it only when the host sets allow_repo_enable = true |
+| `allow_repo_enable` | false | Host-only; lets a repo .pr_agent.toml set agentic_review.enabled |
+| `producer` | "changed_files" | Host-only; context producer, only "changed_files" (full head content of changed files) exists today |
+| `context_max_tokens` | 12000 | Host-only; positive token cap for the agent_context block, also clipped to 25% of each model's input window |
+
+
 ## `[pr_reviewer]` — /review {#pr_reviewer-review}
 
 See [Review](../commands/review.md#configuration-options).

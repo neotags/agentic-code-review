@@ -1846,6 +1846,7 @@ def test_github_provider_reads_from_default_branch_when_requested():
                 "extra_instructions": "",
                 "artifact_context": None,
                 "repo_context": render_instruction_files_with_line_budget({"AGENTS.md": "Repo purpose"}, 10_000),
+                "agent_context": "",
                 "previous_findings": "",
                 "skills_context": "",
                 "require_can_be_split_review": False,

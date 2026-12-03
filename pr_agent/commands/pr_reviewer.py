@@ -9,6 +9,7 @@ from functools import partial
 from openai import APIError
 from pydantic import ValidationError
 
+from pr_agent.algo.agentic import build_agent_context, clip_agent_context
 from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
 from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
 from pr_agent.algo.artifacts import get_artifact_context, prompt_boundary_markers, resolve_artifact_path
@@ -415,6 +416,7 @@ class PRReviewer:
         is_ai_metadata = get_settings().get("config.enable_ai_metadata", False)
         commit_messages_begin, commit_messages_end = prompt_boundary_markers("COMMIT_MESSAGES")
         commit_message_begin, commit_message_end = prompt_boundary_markers("COMMIT_MESSAGE")
+        agent_context_begin, agent_context_end = prompt_boundary_markers("AGENT_CONTEXT")
         self.vars = {
             "title": self.git_provider.pr.title,
             "branch": self.git_provider.get_pr_branch(),
@@ -445,6 +447,9 @@ class PRReviewer:
             "artifact_context": get_artifact_context("pr_reviewer"),
             "skills_context": get_skills_context(),
             "repo_context": build_repo_context(self.git_provider),
+            "agent_context": "",
+            "agent_context_begin": agent_context_begin,
+            "agent_context_end": agent_context_end,
             "previous_findings": previous_findings,
             "commit_messages_str": (
                 "" if self._deferred_commit_messages else self.git_provider.get_commit_messages()
@@ -924,6 +929,8 @@ class PRReviewer:
             unconfirmed_empty_diff = not diff_files and getattr(self.git_provider, "diff_files", diff_files) is None
             if diff_files is None or unconfirmed_empty_diff or (diff_files and filter_bad_extensions(diff_files)):
                 await extract_and_cache_pr_tickets(self.git_provider, self.vars)
+            # Fail-open: returns "" when disabled or on any failure. Runs before diff_files is released.
+            self.vars["agent_context"] = await build_agent_context(self, diff_files)
             # Do not retain uncached providers' prefetched contents during prediction.
             del diff_files
             self._raw_prompt_vars = copy.deepcopy(self.vars)
@@ -1562,6 +1569,10 @@ class PRReviewer:
         raw_prompt_vars = getattr(self, "_raw_prompt_vars", getattr(self, "vars", None))
         ai_handler = getattr(self, "ai_handler", None)
         await prepare_model_token_limits(ai_handler, model)
+        if raw_prompt_vars is not None and raw_prompt_vars.get("agent_context"):
+            # Clip per attempt: a fallback model may have a smaller window. Do it before the budget fit measures vars.
+            raw_prompt_vars = dict(
+                raw_prompt_vars, agent_context=clip_agent_context(raw_prompt_vars["agent_context"], model))
         output_token_reserve = getattr(
             ai_handler, "get_output_token_reserve", None
         )
@@ -1577,18 +1588,31 @@ class PRReviewer:
                     output_token_reserve=output_token_reserve,
                 )
             except FallbackEligibleError:
-                if not raw_prompt_vars.get("previous_findings"):
+                # Shed optional context in order (agentic context first, then earlier findings) until the
+                # prompt fits; agent_context is fail-open, so it must never be what fails the review.
+                retries = []
+                if raw_prompt_vars.get("agent_context"):
+                    retries.append(("Codebase context", {"agent_context": ""}))
+                if raw_prompt_vars.get("previous_findings"):
+                    retries.append(("Earlier findings", {"agent_context": "", "previous_findings": ""}))
+                if not retries:
                     raise
-                get_logger().warning(f"Earlier findings do not fit the prompt budget for {model}, omitting them")
-                self.vars, self.token_handler = fit_related_tickets_to_prompt_budget(
-                    self.git_provider.pr,
-                    dict(raw_prompt_vars, previous_findings=""),
-                    get_settings().pr_review_prompt.system,
-                    get_settings().pr_review_prompt.user,
-                    model,
-                    ai_handler=ai_handler,
-                    output_token_reserve=output_token_reserve,
-                )
+                for index, (label, overrides) in enumerate(retries):
+                    get_logger().warning(f"{label} does not fit the prompt budget for {model}, omitting it")
+                    try:
+                        self.vars, self.token_handler = fit_related_tickets_to_prompt_budget(
+                            self.git_provider.pr,
+                            dict(raw_prompt_vars, **overrides),
+                            get_settings().pr_review_prompt.system,
+                            get_settings().pr_review_prompt.user,
+                            model,
+                            ai_handler=ai_handler,
+                            output_token_reserve=output_token_reserve,
+                        )
+                        break
+                    except FallbackEligibleError:
+                        if index == len(retries) - 1:
+                            raise
         chunking_enabled = get_settings().pr_reviewer.get("enable_large_pr_chunking", False)
         diff_kwargs = {
             "add_line_numbers_to_hunks": True,

@@ -121,6 +121,7 @@ const sidebars = {
     {type: 'doc', id: 'core-abilities/fetching_ticket_context', label: 'Fetching ticket context'},
     {type: 'doc', id: 'core-abilities/metadata', label: 'Local and global metadata'},
     {type: 'doc', id: 'core-abilities/self_reflection', label: 'Self-reflection'},
+    {type: 'doc', id: 'core-abilities/agentic_review', label: 'Agentic review context'},
   ],
 };
 

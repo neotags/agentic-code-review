@@ -521,3 +521,9 @@ clear win.
    (cgroup-only vs `prlimit` wrapper), tested with a large repo.
 7. Whether the `/improve` path (which also runs `/review`) should get exploration
    or reuse the review's `agent_context`.
+8. Budget competition (found in phase 0 review): `agent_context` is added before the
+   diff is packed, so its tokens come out of the diff budget. On PRs near the limit,
+   hunks move to `remaining_files_list` while their full content sits in the block,
+   and in chunked mode every chunk carries the whole block. Options: size the block
+   from the budget left after diff packing, and/or include only files whose patch is
+   in that prompt or chunk. Decide before phase 1, whose notes have the same problem.
