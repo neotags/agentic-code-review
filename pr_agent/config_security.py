@@ -46,7 +46,8 @@ REPO_HOST_ONLY_KEYS_BY_SECTION = {
     # agentic_review.enabled is host-only unless the host sets allow_repo_enable (see is_repo_host_only_key).
     "agentic_review": frozenset({
         "allow_repo_enable", "producer", "context_max_tokens", "model", "tool_calling", "tool_output_max_tokens",
-        "clone_timeout_sec", "clone_max_size_mb", "max_concurrent_runs", "tools_enabled", "max_iterations_cap",
+        "clone_timeout_sec", "clone_max_size_mb", "index_timeout_sec", "index_max_files", "max_concurrent_runs",
+        "tools_enabled", "max_iterations_cap",
         "max_total_tokens_cap", "max_wall_clock_sec_cap", "allow_fork_prs", "allowed_author_associations",
     }),
     "aws": frozenset({"aws_access_key_id", "aws_region_name"}),
@@ -218,7 +219,8 @@ CLI_HOST_ONLY_KEYS_BY_SECTION = {
     "agentic_review": frozenset({
         "enabled", "max_iterations", "max_total_tokens", "max_wall_clock_sec",
         "allow_repo_enable", "producer", "context_max_tokens", "model", "tool_calling", "tool_output_max_tokens",
-        "clone_timeout_sec", "clone_max_size_mb", "max_concurrent_runs", "tools_enabled", "max_iterations_cap",
+        "clone_timeout_sec", "clone_max_size_mb", "index_timeout_sec", "index_max_files", "max_concurrent_runs",
+        "tools_enabled", "max_iterations_cap",
         "max_total_tokens_cap", "max_wall_clock_sec_cap", "allow_fork_prs", "allowed_author_associations",
     }),
     "config": frozenset({
@@ -286,7 +288,8 @@ PER_DIRECTORY_HOST_ONLY_KEYS_BY_SECTION = {
     "agentic_review": frozenset({
         "enabled", "max_iterations", "max_total_tokens", "max_wall_clock_sec",
         "allow_repo_enable", "producer", "context_max_tokens", "model", "tool_calling", "tool_output_max_tokens",
-        "clone_timeout_sec", "clone_max_size_mb", "max_concurrent_runs", "tools_enabled", "max_iterations_cap",
+        "clone_timeout_sec", "clone_max_size_mb", "index_timeout_sec", "index_max_files", "max_concurrent_runs",
+        "tools_enabled", "max_iterations_cap",
         "max_total_tokens_cap", "max_wall_clock_sec_cap", "allow_fork_prs", "allowed_author_associations",
     }),
     "pr_reviewer": frozenset({

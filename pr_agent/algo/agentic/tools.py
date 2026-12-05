@@ -1,8 +1,9 @@
 """Read-only explorer tools over the PR-head clone.
 
 Every argument comes from a model reading PR-author-controlled text, so it is validated here: fixed argv (no
-shell, model text only ever after ``-e``/``--glob`` or as a path), realpath containment, symlinks and secret-looking
-paths rejected, outputs capped. A tool whose binary is missing is not registered.
+shell, model text only ever after ``-e``/``--glob``/``--`` or as a path), realpath containment, symlinks and
+secret-looking paths rejected, outputs capped. A tool whose binary is missing is not registered, and the codegraph
+tools only when the clone's index was built (``codegraph.build_index``).
 """
 
 import fnmatch
@@ -20,6 +21,9 @@ MAX_GLOB_CHARS = 200
 MAX_GLOBS = 10
 MAX_READ_LINES = 400
 MAX_LIST_ENTRIES = 300
+MAX_QUERY_CHARS = 300
+MAX_SYMBOL_CHARS = 200
+CODEGRAPH_EXPLORE_MAX_FILES = 4
 TOOL_TIMEOUT_SEC = 20
 _DENIED_DIRS = {".git", ".codegraph"}
 _DENIED_NAMES = (".env", ".env.*", "*.pem", "*.key", "id_rsa*", "id_ed25519*", ".secrets.toml", "*.p12", "*.pfx")
@@ -78,6 +82,7 @@ class Tool:
     parameters: dict
     handler: object
     required_binary: str | None = None
+    requires_index: bool = False  # offered only when the codegraph index of the clone was built
 
     def schema(self) -> dict:
         return {"type": "function",
@@ -165,6 +170,58 @@ async def list_files(ctx: ToolContext, args: dict) -> str:
     return ("\n".join(shown) + more) if shown else "No files match."
 
 
+def _codegraph_argument(value, name: str, max_chars: int) -> str:
+    value = _validated_text(value, name, max_chars).strip()
+    if not value or value.startswith("-"):
+        raise ToolError(f"{name} must not be empty or start with '-'")
+    return value
+
+
+async def _run_codegraph(ctx: ToolContext, subcommand: str, options: list[str], argument: str) -> str:
+    # The model's text only ever follows "--" (or a fixed option), so it cannot become a codegraph flag.
+    argv = [shutil.which("codegraph"), subcommand, "--path", ".", *options, "--", argument]
+    try:
+        returncode, output = await run_command(
+            argv, cwd=ctx.repo_dir, env=child_env(ctx.home), timeout=TOOL_TIMEOUT_SEC,
+            max_bytes=ctx.output_max_tokens * 16)
+    except CommandFailed as e:
+        raise ToolError(str(e)) from e
+    if returncode != 0:
+        raise ToolError(f"codegraph {subcommand} failed")
+    text = output.decode("utf-8", errors="replace")
+    for root in {os.path.realpath(ctx.repo_dir), ctx.repo_dir}:  # keep paths repository-relative
+        text = text.replace(root + os.sep, "")
+    return text.strip() or "No results."
+
+
+def _file_option(args: dict) -> list[str]:
+    if not args.get("file"):
+        return []
+    return ["--file", _codegraph_argument(args.get("file"), "file", 1024)]
+
+
+async def codegraph_explore(ctx: ToolContext, args: dict) -> str:
+    query = _codegraph_argument(args.get("query"), "query", MAX_QUERY_CHARS)
+    return await _run_codegraph(ctx, "explore", ["--max-files", str(CODEGRAPH_EXPLORE_MAX_FILES)], query)
+
+
+async def codegraph_callers(ctx: ToolContext, args: dict) -> str:
+    symbol = _codegraph_argument(args.get("symbol"), "symbol", MAX_SYMBOL_CHARS)
+    return await _run_codegraph(ctx, "callers", [*_file_option(args), "--limit", "30"], symbol)
+
+
+async def codegraph_impact(ctx: ToolContext, args: dict) -> str:
+    symbol = _codegraph_argument(args.get("symbol"), "symbol", MAX_SYMBOL_CHARS)
+    return await _run_codegraph(ctx, "impact", [*_file_option(args), "--depth", "2"], symbol)
+
+
+_SYMBOL_PARAMETERS = {"type": "object", "properties": {
+    "symbol": {"type": "string", "description": "Function, method, class or constant name, for example "
+                                                "parse_config or Loader.load"},
+    "file": {"type": "string", "description": "Optional path or path suffix of the defining file, to pick one of "
+                                              "several definitions"},
+}, "required": ["symbol"]}
+
 ALL_TOOLS = (
     Tool("code_search",
          "Search the repository at the PR head with a Rust regex (ripgrep). Returns path:line: text matches with "
@@ -188,7 +245,23 @@ ALL_TOOLS = (
          {"type": "object", "properties": {"glob": {"type": "string", "description": "for example src/**/*.py"}},
           "required": ["glob"]},
          list_files, required_binary="git"),
+    Tool("codegraph_explore",
+         "Ask the code index about an area: give symbol names, file names or a short question. Returns the "
+         "line-numbered source of the relevant symbols, their callers and callees, and the tests that use them, in "
+         "one call. Prefer it to several searches and reads.",
+         {"type": "object", "properties": {
+             "query": {"type": "string", "description": "for example \"parse_config Loader.load\""},
+         }, "required": ["query"]},
+         codegraph_explore, required_binary="codegraph", requires_index=True),
+    Tool("codegraph_callers",
+         "List every function and file that calls or imports a symbol, with path:line, from the code index.",
+         _SYMBOL_PARAMETERS, codegraph_callers, required_binary="codegraph", requires_index=True),
+    Tool("codegraph_impact",
+         "List the symbols and files affected by changing a symbol (its dependents, two levels deep), from the "
+         "code index.",
+         _SYMBOL_PARAMETERS, codegraph_impact, required_binary="codegraph", requires_index=True),
 )
+CODEGRAPH_TOOLS = tuple(tool.name for tool in ALL_TOOLS if tool.requires_index)
 
 
 @dataclass
@@ -198,10 +271,10 @@ class ToolRegistry:
     log: list = field(default_factory=list)  # audit: tool name, argument keys, result size
 
     @classmethod
-    def build(cls, ctx: ToolContext, enabled) -> "ToolRegistry":
+    def build(cls, ctx: ToolContext, enabled, index_ready: bool = False) -> "ToolRegistry":
         registry = cls(ctx)
         for tool in ALL_TOOLS:
-            if tool.name not in enabled:
+            if tool.name not in enabled or (tool.requires_index and not index_ready):
                 continue
             if tool.required_binary and shutil.which(tool.required_binary) is None:
                 get_logger().info(f"agentic_review: {tool.required_binary} not found, {tool.name} disabled")

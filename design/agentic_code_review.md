@@ -530,8 +530,36 @@ clear win.
   `github_app_agentic` / `gitlab_webhook_agentic` targets that add them under `/opt/agentic/bin` with
   `CODEGRAPH_TELEMETRY=0` and `DO_NOT_TRACK=1`. Default images are unchanged. Open item 2, first half: codegraph
   publishes linux arm64 and x64 bundles with its own Node runtime; they need glibc >= 2.34, libstdc++ and libgcc_s,
-  which the Debian base has. Still open: the codegraph explorer tools and seed, the Linux memory/time measurement on
-  a large repo, and the sre-gitops/ECR items.
+  which the Debian base has. 1.6.7 is still the latest release (checked 2026-12-05).
+- **D**, codegraph tools and seed, are done (`algo/agentic/codegraph.py`; tool wrappers in `tools.py`), with these
+  differences from the sections above:
+  - **What is built:**
+    - The index is built per exploration with `codegraph init -y --local-only .`. Per-commit runs reuse the notes,
+      so the index is never stale.
+    - It is skipped (`stats.index = "skipped:<reason>"`) when the binary is missing, when there are more than
+      `index_max_files` tracked files, or when there is not enough time.
+    - Its timeout is `min(index_timeout_sec, half the time left after the clone)`.
+    - Before indexing, secret-looking files are deleted from the working tree, so the index never holds them.
+  - **Tool argv:** model text is passed only after `--`, or as the value of a fixed `--file` option. Values starting
+    with `-` are refused, and the clone's absolute path is stripped from the output.
+  - **Seed:**
+    - It is the header line of `codegraph node --path . --symbols-only --file <changed file>` (open item 3: the
+      format is `**path** — N symbols, used by K files: a, b`, or `... no other indexed file depends on it`).
+    - It covers at most 10 files in 10 s total and is capped at 1,000 tokens.
+    - It goes into the explorer's user message, not into the reviewer prompt.
+  - **Process groups:** every tool child now starts in its own process group, which is killed on timeout or exit.
+- **Open item 6 is settled: the cgroup limit only.** Measured in a Linux arm64 container (4 CPUs, python:3.14-slim
+  base, the official codegraph bundle) indexing this repository (about 1,500 files):
+  - **No limit:** 10 s, peak RSS 1.27 GB (the macOS figure, again).
+  - **Under a 700 MB cgroup limit:** 15 s, peak RSS 610 MB. The indexer takes what is free, not what it needs.
+  - **Under a 400 MB limit:** it thrashed at about 360% CPU for over 10 minutes and was not OOM-killed.
+  - **`prlimit --as` (2 or 4 GB) and `prlimit --data=1G`:** both crash the bundled node at start-up.
+  - **`NODE_OPTIONS=--max-old-space-size`:** it barely changes RSS, because most of it is native memory and WASM.
+
+  So `index_timeout_sec` is the guard against a thrashing index, and the pod limit must leave about 1 GB of
+  headroom per concurrent run.
+- Still open: a measurement on a repo much larger than this one, and the sre-gitops/ECR items (the image build and
+  push, plus pod memory and `/tmp` sizing).
 
 ## Open items to verify before PR C/D
 

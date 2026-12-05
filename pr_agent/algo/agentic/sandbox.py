@@ -6,6 +6,7 @@ subprocess gets a scrubbed environment built here, and is run without a shell, w
 
 import asyncio
 import os
+import signal
 
 # Read by tools themselves; everything else in the parent environment is dropped.
 _PASSTHROUGH = ("PATH", "LANG", "LC_ALL", "TZ")
@@ -16,7 +17,8 @@ def child_env(home: str) -> dict:
     """Minimal environment for tool subprocesses (rg, git ls-files)."""
     env = {key: os.environ[key] for key in _PASSTHROUGH if key in os.environ}
     env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
-    env.update({"HOME": home, "XDG_CONFIG_HOME": home, "CODEGRAPH_TELEMETRY": "0", "DO_NOT_TRACK": "1"})
+    env.update({"HOME": home, "XDG_CONFIG_HOME": home, "CODEGRAPH_TELEMETRY": "0", "DO_NOT_TRACK": "1",
+                "NO_COLOR": "1"})
     return env
 
 
@@ -50,21 +52,31 @@ class CommandFailed(Exception):
 
 
 async def run_command(argv: list[str], *, cwd: str, env: dict, timeout: float, max_bytes: int) -> tuple[int, bytes]:
-    """Run ``argv`` (no shell); return ``(returncode, stdout)`` with stdout cut at ``max_bytes``."""
+    """Run ``argv`` (no shell); return ``(returncode, stdout)`` with stdout cut at ``max_bytes``.
+
+    The child leads its own process group, so a timeout also kills anything it started (codegraph's node workers).
+    """
     process = await asyncio.create_subprocess_exec(
         *argv, cwd=cwd, env=env, stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, start_new_session=True,
     )
     try:
         output = await asyncio.wait_for(_read_capped(process, max_bytes), timeout)
         returncode = await asyncio.wait_for(process.wait(), timeout)
         return returncode, output
     except TimeoutError as e:
-        raise CommandFailed(f"{argv[0]} timed out after {timeout:.0f}s") from e
+        raise CommandFailed(f"{os.path.basename(argv[0])} timed out after {timeout:.0f}s") from e
     finally:
+        _kill_group(process)
         if process.returncode is None:
-            process.kill()
             await process.wait()
+
+
+def _kill_group(process) -> None:
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
 
 
 async def _read_capped(process, max_bytes: int) -> bytes:

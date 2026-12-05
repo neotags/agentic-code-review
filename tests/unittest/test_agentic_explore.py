@@ -15,8 +15,8 @@ from pr_agent.algo.agentic import sandbox, tools
 from pr_agent.algo.agentic.context import build_agent_context, clip_agent_context
 from pr_agent.algo.agentic.loop import BUDGET_REACHED_MESSAGE, Budget, explore
 from pr_agent.algo.agentic.notes import verify_citations
-from pr_agent.algo.agentic.settings import load_settings
-from pr_agent.algo.agentic.tools import ToolContext, ToolError, ToolRegistry, resolve_repo_path
+from pr_agent.algo.agentic.settings import EXPLORER_TOOLS, load_settings
+from pr_agent.algo.agentic.tools import CODEGRAPH_TOOLS, ToolContext, ToolError, ToolRegistry, resolve_repo_path
 from pr_agent.algo.agentic.workspace import AgenticRun, close_agentic_run, get_agentic_run
 from pr_agent.algo.ai_handlers.tool_calling import ToolCompletion
 from pr_agent.algo.types import EDIT_TYPE, FilePatchInfo
@@ -123,6 +123,27 @@ async def test_run_command_caps_output_and_times_out(tmp_path):
     with pytest.raises(sandbox.CommandFailed):
         await sandbox.run_command(["python3", "-c", "import time; time.sleep(5)"], cwd=str(tmp_path),
                                   env=sandbox.child_env(str(tmp_path)), timeout=0.5, max_bytes=1000)
+
+
+async def test_run_command_timeout_kills_grandchildren(tmp_path):
+    """codegraph's launcher hands off to node, which starts workers: a timeout must not leave them running."""
+    pid_file = tmp_path / "grandchild.pid"
+    script = ("import subprocess, sys, time\n"
+              "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+              f"open({str(pid_file)!r}, 'w').write(str(p.pid))\n"
+              "time.sleep(30)\n")
+    with pytest.raises(sandbox.CommandFailed):
+        await sandbox.run_command(["python3", "-c", script], cwd=str(tmp_path), env=sandbox.child_env(str(tmp_path)),
+                                  timeout=1.5, max_bytes=1000)
+    grandchild = int(pid_file.read_text())
+    for _ in range(50):
+        try:
+            os.kill(grandchild, 0)
+        except ProcessLookupError:
+            break
+        await asyncio.sleep(0.05)
+    else:
+        pytest.fail("grandchild survived the timeout")
 
 
 # --- clone -------------------------------------------------------------------------------------
@@ -484,15 +505,21 @@ def test_repo_limits_are_clamped_to_host_caps(monkeypatch):
     assert settings.max_wall_clock_sec == 180
 
 
-@pytest.mark.parametrize("value", [["code_search", "evil"], "read_file, list_files", '["read_file"]'])
+@pytest.mark.parametrize("value", [["code_search", "evil"], "read_file, codegraph_explore", '["read_file"]'])
 def test_tools_enabled_parses_every_setting_shape(monkeypatch, value):
     monkeypatch.setitem(get_settings().agentic_review, "tools_enabled", value)
-    assert set(load_settings().tools_enabled) <= {"code_search", "read_file", "list_files"}
+    assert set(load_settings().tools_enabled) <= set(EXPLORER_TOOLS)
     assert load_settings().tools_enabled
 
 
+def test_default_tools_include_codegraph():
+    assert set(CODEGRAPH_TOOLS) <= set(load_settings().tools_enabled)
+    assert set(CODEGRAPH_TOOLS) == {"codegraph_explore", "codegraph_callers", "codegraph_impact"}
+
+
 @pytest.mark.parametrize("key", ["model", "tool_calling", "tools_enabled", "allow_fork_prs", "max_iterations_cap",
-                                 "allowed_author_associations", "clone_timeout_sec", "max_concurrent_runs"])
+                                 "allowed_author_associations", "clone_timeout_sec", "max_concurrent_runs",
+                                 "index_timeout_sec", "index_max_files"])
 def test_phase1_host_only_keys(key):
     assert is_repo_host_only_key("agentic_review", key)
     assert key in CLI_HOST_ONLY_KEYS_BY_SECTION["agentic_review"]

@@ -30,11 +30,25 @@ The explorer runs once per review, before the review call:
 1. PR-Agent checks out the PR head in a temporary directory: a shallow, blob-filtered clone of the base repository,
    then the head commit (or the hosted PR ref, so fork PRs need no fork credentials). The token is sent as an HTTP
    header through the environment, never on a command line or in `.git/config`.
-2. A model (`agentic_review.model`, or `config.model`) calls read-only tools: `code_search` (ripgrep),
-   `read_file` and `list_files`. Tools run without a shell, with a scrubbed environment, inside the clone only;
-   symlinks and secret-looking files (`.env*`, `*.pem`, `*.key`, ...) are refused.
-3. Its Markdown notes must cite `path:line` for every fact. PR-Agent drops any note line whose location does not
+2. If a codegraph tool is enabled and the `codegraph` binary is on `PATH`, PR-Agent indexes the clone with
+   [codegraph](https://github.com/colbymchenry/codegraph). Any `.codegraph/` directory in the checkout is deleted
+   first, and so are secret-looking files, so they never reach the index. For each changed file it then asks the index
+   which other files depend on it, and adds that list to the explorer's first message. No model call is made for
+   this.
+3. A model (`agentic_review.model`, or `config.model`) calls read-only tools:
+   - `code_search` (ripgrep), `read_file` and `list_files`;
+   - when the index was built, also `codegraph_explore` (the relevant symbols' source, callers and tests in one
+     call), `codegraph_callers` and `codegraph_impact`.
+
+   Tools run without a shell, with a scrubbed environment, inside the clone only. Symlinks and secret-looking files
+   (`.env*`, `*.pem`, `*.key`, ...) are refused, and so is the index directory.
+4. Its Markdown notes must cite `path:line` for every fact. PR-Agent drops any note line whose location does not
    exist in the clone, then caps the notes at `context_max_tokens`. The explorer transcript is discarded.
+
+Codegraph is optional. The index is skipped in four cases: the binary is missing, the checkout has more than
+`index_max_files` tracked files, the index build fails, or it runs past its time limit. That limit is
+`index_timeout_sec`, but never more than half of the run's time left after the clone. When the index is skipped, the
+run goes on with the other tools.
 
 It only runs when all of these hold, and otherwise the review uses `changed_files`:
 
@@ -50,7 +64,8 @@ runs diff-only. `max_iterations`, `max_total_tokens` and `max_wall_clock_sec` bo
 them, never above the host's `*_cap` values. In per-commit review the PR is explored once and the notes are reused
 for every commit.
 
-`code_search` needs the `rg` binary on `PATH`; without it the tool is not offered. The checkout and the model calls
+`code_search` needs the `rg` binary on `PATH`, and the codegraph tools need `codegraph`. A tool whose binary is
+missing is not offered. The checkout and the model calls
 add latency before the review call, and the review still has to finish within the server's worker timeout.
 
 ### Docker images
@@ -67,6 +82,18 @@ docker build -f docker/Dockerfile --target github_app_agentic -t pr-agent:github
 
 Clones are written to the system temporary directory, so give the container a size-limited volume there (for
 example a Kubernetes `emptyDir` with `sizeLimit` mounted at `/tmp`).
+
+Indexing uses as much memory as it can get, and the container's memory limit is the only ceiling. Here is how it
+behaved on Linux arm64 with 4 CPUs, indexing a repository of about 1,500 files:
+
+| Container memory limit | Peak memory of the indexer | Time |
+| --- | --- | --- |
+| none | about 1.3 GB | 10 s |
+| 700 MB | about 600 MB | 15 s |
+| 400 MB | thrashes without finishing | stopped after 10 minutes |
+
+Size the container for `max_concurrent_runs` indexers on top of the workers. Below the indexer's working set it
+thrashes rather than failing, and `index_timeout_sec` is what stops it.
 
 ## How the block is used
 
@@ -88,6 +115,6 @@ the "not reviewed" list, and in chunked reviews every chunk carries the whole bl
 | `producer` | host | `changed_files` or `explore`. |
 | `context_max_tokens` | host | Token cap for the block. |
 | `max_iterations`, `max_total_tokens`, `max_wall_clock_sec` | host; a repository may lower them | Explorer limits. |
-| every other key | host | Explorer model, tools, clone limits, concurrency, caps and author policy. |
+| every other key | host | Explorer model, tools, clone and index limits, concurrency, caps and author policy. |
 
 All keys are listed in the [configuration reference](../usage-guide/configuration_reference.md).

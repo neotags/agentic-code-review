@@ -11,10 +11,11 @@ import time
 from jinja2 import StrictUndefined
 from jinja2.sandbox import SandboxedEnvironment
 
+from pr_agent.algo.agentic.codegraph import IndexUnavailable, build_index, dependents_seed
 from pr_agent.algo.agentic.loop import Budget, explore
 from pr_agent.algo.agentic.notes import verify_citations
 from pr_agent.algo.agentic.settings import AgenticSettings
-from pr_agent.algo.agentic.tools import ToolContext, ToolRegistry
+from pr_agent.algo.agentic.tools import CODEGRAPH_TOOLS, ToolContext, ToolRegistry
 from pr_agent.algo.agentic.workspace import get_agentic_run
 from pr_agent.algo.artifacts import prompt_boundary_markers
 from pr_agent.algo.token_budget import clip_tokens
@@ -28,6 +29,8 @@ DESCRIPTION_MAX_TOKENS = 1500
 NOTES_HEADER = "Notes from a read-only exploration of the repository at the PR head:"
 # Leave room after exploration for the review call itself inside the webhook worker's timeout.
 CLONE_SHARE_OF_DEADLINE = 0.5
+# The index may use at most this share of the time left after the clone; the rest is for the explorer's turns.
+INDEX_SHARE_OF_REMAINING = 0.5
 
 _semaphores: dict = {}
 
@@ -77,7 +80,8 @@ def _diff_text(files) -> str:
     return clip_tokens("\n\n".join(patches), DIFF_MAX_TOKENS)
 
 
-def render_prompts(reviewer, files, settings: AgenticSettings) -> tuple[str, str]:
+def render_prompts(reviewer, files, settings: AgenticSettings, seed: str = "",
+                   codegraph: bool = False) -> tuple[str, str]:
     prompts = get_settings().agentic_review_prompt
     reviewer_vars = getattr(reviewer, "vars", {}) or {}
     variables = {
@@ -85,6 +89,8 @@ def render_prompts(reviewer, files, settings: AgenticSettings) -> tuple[str, str
         "description": clip_tokens(reviewer_vars.get("description") or "", DESCRIPTION_MAX_TOKENS),
         "changed_files": _changed_files_text(files),
         "diff": _diff_text(files),
+        "seed": seed,
+        "codegraph": codegraph,
         # Roughly 1.3 tokens per word, leaving headroom under the context cap.
         "max_note_words": max(100, settings.context_max_tokens // 2),
     }
@@ -142,6 +148,24 @@ async def build_explore_context(reviewer, files, settings: AgenticSettings) -> s
         return run.notes
 
 
+async def _index(ctx: ToolContext, settings: AgenticSettings, deadline: float, stats: dict) -> bool:
+    """Build the codegraph index when a codegraph tool is enabled; on any failure the run goes on without them."""
+    if not any(name in settings.tools_enabled for name in CODEGRAPH_TOOLS):
+        return False
+    started = time.monotonic()
+    timeout = min(settings.index_timeout_sec, (deadline - started) * INDEX_SHARE_OF_REMAINING)
+    try:
+        await build_index(ctx.repo_dir, ctx.home, timeout, settings.index_max_files)
+        stats["index"] = "ok"
+    except IndexUnavailable as e:
+        stats["index"] = f"skipped:{e}"
+    except Exception as e:
+        stats["index"] = "failed"
+        get_logger().warning(f"agentic_review: codegraph index failed: {type(e).__name__}")
+    stats["index_sec"] = round(time.monotonic() - started, 1)
+    return stats["index"] == "ok"
+
+
 async def _explore(reviewer, run, files, settings: AgenticSettings, model: str, started: float, stats: dict) -> str:
     deadline = started + settings.max_wall_clock_sec
     await _show_progress(reviewer)
@@ -151,11 +175,14 @@ async def _explore(reviewer, run, files, settings: AgenticSettings, model: str, 
         raise RuntimeError("clone failed")
     stats["clone_sec"] = round(time.monotonic() - started, 1)
     stats["failed_stage"] = "explore"
-    registry = ToolRegistry.build(ToolContext(run.repo_dir, run.home, settings.tool_output_max_tokens),
-                                  settings.tools_enabled)
+    ctx = ToolContext(run.repo_dir, run.home, settings.tool_output_max_tokens)
+    index_ready = await _index(ctx, settings, deadline, stats)
+    registry = ToolRegistry.build(ctx, settings.tools_enabled, index_ready=index_ready)
     if not registry.tools:
         raise RuntimeError("no explorer tool is available")
-    system, user = render_prompts(reviewer, files, settings)
+    seed = await dependents_seed(ctx, files) if index_ready else ""
+    system, user = render_prompts(reviewer, files, settings, seed=seed,
+                                  codegraph=any(name in registry.tools for name in CODEGRAPH_TOOLS))
     budget = Budget(settings.max_iterations, settings.max_total_tokens, deadline)
     result = await explore(reviewer.ai_handler, model, system, user, registry, budget)
     stats.pop("failed_stage", None)

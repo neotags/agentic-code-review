@@ -179,8 +179,10 @@ See [Agentic review context](../core-abilities/agentic_review.md).
 | `tool_output_max_tokens` | 3000 | Host-only; token cap on each explorer tool result |
 | `clone_timeout_sec` | 120 | Host-only; clone + fetch + checkout timeout, at most half of max_wall_clock_sec |
 | `clone_max_size_mb` | 500 | Host-only; checkout larger than this aborts exploration |
+| `index_timeout_sec` | 60 | Host-only; codegraph index build timeout, at most half the time left after the clone; on timeout the codegraph tools are left out |
+| `index_max_files` | 20000 | Host-only; checkouts with more tracked files are not indexed, so the codegraph tools are left out |
 | `max_concurrent_runs` | 1 | Host-only; explorer runs at once per worker; a run that waits over 5 s falls back to "changed_files" |
-| `tools_enabled` | ["code_search", "read_file", "list_files"] | Host-only; explorer tools; code_search needs ripgrep (rg) on PATH |
+| `tools_enabled` | ["code_search", "read_file", "list_files", "codegraph_explore", "codegraph_callers", "codegraph_impact"] | Host-only; explorer tools; code_search needs rg, codegraph_* need codegraph on PATH |
 | `max_iterations_cap` | 12 | Host-only ceiling for max_iterations |
 | `max_total_tokens_cap` | 250000 | Host-only ceiling for max_total_tokens |
 | `max_wall_clock_sec_cap` | 200 | Host-only ceiling for max_wall_clock_sec; the gunicorn worker timeout is 240 s |

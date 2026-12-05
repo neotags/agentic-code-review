@@ -7,7 +7,8 @@ from pr_agent.config_loader import get_settings
 
 PRODUCER_CHANGED_FILES = "changed_files"
 PRODUCER_EXPLORE = "explore"
-EXPLORER_TOOLS = ("code_search", "read_file", "list_files")
+EXPLORER_TOOLS = ("code_search", "read_file", "list_files", "codegraph_explore", "codegraph_callers",
+                  "codegraph_impact")
 DEFAULT_ASSOCIATIONS = ("OWNER", "MEMBER", "COLLABORATOR")
 
 
@@ -52,6 +53,8 @@ class AgenticSettings:
     tool_output_max_tokens: int
     clone_timeout_sec: int
     clone_max_size_mb: int
+    index_timeout_sec: int
+    index_max_files: int
     max_concurrent_runs: int
     tools_enabled: tuple[str, ...]
     allow_fork_prs: bool
@@ -80,6 +83,8 @@ def load_settings() -> AgenticSettings:
         tool_output_max_tokens=_positive_int(settings.agentic_review.get("tool_output_max_tokens"), 3000),
         clone_timeout_sec=_positive_int(settings.agentic_review.get("clone_timeout_sec"), 120),
         clone_max_size_mb=_positive_int(settings.agentic_review.get("clone_max_size_mb"), 500),
+        index_timeout_sec=_positive_int(settings.agentic_review.get("index_timeout_sec"), 60),
+        index_max_files=_positive_int(settings.agentic_review.get("index_max_files"), 20000),
         max_concurrent_runs=_positive_int(settings.agentic_review.get("max_concurrent_runs"), 1),
         tools_enabled=tuple(tool for tool in enabled_tools if tool in EXPLORER_TOOLS),
         allow_fork_prs=_bool(settings.agentic_review.get("allow_fork_prs"), "allow_fork_prs"),
