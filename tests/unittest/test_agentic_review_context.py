@@ -149,18 +149,14 @@ class _StopAfterFit(Exception):
     pass
 
 
-@pytest.mark.parametrize("previous_findings", ["", "earlier"])
-async def test_over_budget_context_is_dropped_not_fatal(monkeypatch, previous_findings):
-    """An agent_context that overflows the prompt budget is shed so the review still runs diff-only."""
-    from pr_agent.algo.token_budget import FallbackEligibleError
+async def test_context_is_kept_out_of_the_diff_budget(monkeypatch):
+    """The diff is packed against a prompt without the block, so the block can never push hunks out."""
     from pr_agent.commands import pr_reviewer as reviewer_module
 
     seen = []
 
     def fit(pr, prompt_vars, *args, **kwargs):
-        seen.append((prompt_vars["agent_context"], prompt_vars["previous_findings"]))
-        if prompt_vars["agent_context"]:
-            raise FallbackEligibleError("too big")
+        seen.append(prompt_vars["agent_context"])
         return dict(prompt_vars), object()
 
     async def stop(*args, **kwargs):
@@ -172,12 +168,165 @@ async def test_over_budget_context_is_dropped_not_fatal(monkeypatch, previous_fi
     reviewer = reviewer_module.PRReviewer.__new__(reviewer_module.PRReviewer)
     reviewer.git_provider = SimpleNamespace(pr=None)
     reviewer.ai_handler = None
-    reviewer._raw_prompt_vars = {"agent_context": "File: a.py\n1| x", "previous_findings": previous_findings}
+    block = agentic_context._pack_sections([agentic_context._render_section(_file("a.py", "x = 1\n"))], 10**6)
+    reviewer._raw_prompt_vars = {"agent_context": block, "previous_findings": ""}
     with pytest.raises(_StopAfterFit):
         await reviewer._prepare_prediction("model")
-    assert seen[0][0] and seen[1] == ("", previous_findings)
-    assert reviewer.vars["agent_context"] == ""
-    assert reviewer._raw_prompt_vars["agent_context"]  # the raw copy is kept for the next model attempt
+    assert seen == [""] and reviewer.vars["agent_context"] == ""
+    assert reviewer._attempt_agent_context == block  # clipped for this model, fitted per call
+    assert reviewer._raw_prompt_vars["agent_context"] == block  # the raw copy is kept for the next model attempt
+
+
+# --- fitting the block into each review call ---------------------------------------------------
+
+def _block(*names, lines=1):
+    files = [_file(name, "value = 1\n" * lines) for name in names]
+    return agentic_context._pack_sections([agentic_context._render_section(f) for f in files], 10**6)
+
+
+def _diff(*names):
+    return "".join(f"\n\n## File: '{name}'\n\n@@ -1 +1 @@\n+x\n" for name in names)
+
+
+class _Budget:
+    """Counts a request as fixed + diff + block tokens; ``skew`` makes the model tokenizer count the block higher."""
+
+    def __init__(self, limit, fixed=100, skew=1.0):
+        self.limit, self.fixed, self.skew = limit, fixed, skew
+
+    def input_token_limit(self, *args, **kwargs):
+        return self.limit
+
+    def fit_prompt_variable(self, variables, name, text, **kwargs):
+        from pr_agent.algo.token_budget import FallbackEligibleError
+
+        tokens = (self.fixed + agentic_context._count_tokens(variables["diff"])
+                  + int(agentic_context._count_tokens(text) * self.skew))
+        if tokens > self.limit:
+            raise FallbackEligibleError("too big")
+        return SimpleNamespace(input_tokens=tokens, optional_text=text, system_prompt="", user_prompt="")
+
+
+def _fitting_reviewer(block):
+    from pr_agent.commands.pr_reviewer import PRReviewer
+
+    reviewer = PRReviewer.__new__(PRReviewer)
+    reviewer.ai_handler = None
+    reviewer._attempt_agent_context = block
+    return reviewer
+
+
+def test_fit_keeps_the_whole_block_when_there_is_room():
+    block = _block("a.py", "b.py")
+    assert _fitting_reviewer(block)._fit_agent_context("m", _Budget(10**6), {}, _diff("a.py", "b.py")) == block
+
+
+def test_fit_keeps_only_files_in_this_call():
+    """In chunked mode each chunk carries the files whose patch it holds, not the whole block."""
+    reviewer = _fitting_reviewer(_block("a.py", "b.py", "c.py"))
+    text = reviewer._fit_agent_context("m", _Budget(10**6), {}, _diff("b.py"))
+    assert "File: b.py" in text and "File: a.py" not in text and "File: c.py" not in text
+    assert reviewer._fit_agent_context("m", _Budget(10**6), {}, _diff("other.py")) == ""
+
+
+@pytest.mark.parametrize("skew", [1.0, 1.6])
+def test_fit_drops_whole_files_to_the_room_the_diff_leaves(skew):
+    small, big = _block("small.py", lines=5), _block("big.py", lines=400)
+    block = agentic_context._pack_sections(
+        [*agentic_context._sections(small), *agentic_context._sections(big)], 10**6)
+    diff = _diff("small.py", "big.py")
+    room = agentic_context._count_tokens(small) * 2
+    budget = _Budget(100 + agentic_context._count_tokens(diff) + room, skew=skew)
+    text = _fitting_reviewer(block)._fit_agent_context("m", budget, {}, diff)
+    assert text.startswith("Full content of changed files") and "File: small.py" in text
+    assert "File: big.py" not in text  # dropped whole, never cut part-way
+    budget.fit_prompt_variable({"diff": diff}, "agent_context", text)  # the exact request fits
+
+
+def test_fit_returns_empty_when_the_diff_fills_the_prompt():
+    diff = _diff("a.py")
+    budget = _Budget(100 + agentic_context._count_tokens(diff) + 5)
+    assert _fitting_reviewer(_block("a.py"))._fit_agent_context("m", budget, {}, diff) == ""
+    # A diff that does not fit on its own is the caller's failure to report, not this helper's.
+    assert _fitting_reviewer(_block("a.py"))._fit_agent_context("m", _Budget(10), {}, diff) == ""
+
+
+def test_fit_keeps_explorer_notes_whole_across_chunks_and_cuts_at_lines():
+    notes = "Notes from a read-only exploration:\n\n" + "\n".join(f"- fact {i} `x.py:{i}`" for i in range(300))
+    reviewer = _fitting_reviewer(notes)
+    assert reviewer._fit_agent_context("m", _Budget(10**6), {}, _diff("unrelated.py")) == notes
+    diff = _diff("a.py")
+    clipped = reviewer._fit_agent_context("m", _Budget(100 + agentic_context._count_tokens(diff) + 200), {}, diff)
+    assert clipped and len(clipped) < len(notes)
+    assert clipped.splitlines()[-2].startswith("- fact") and clipped.endswith("...(truncated)")
+
+
+@pytest.mark.parametrize("room", [0, 60, 10**5])
+def test_fit_with_the_real_review_prompt_and_budget(room):
+    """With the real templates and request counting, the diff always fits whole and the block takes what is left."""
+    from pr_agent.algo.token_budget import AttemptTokenBudget
+    from pr_agent.commands.pr_reviewer import OUTPUT_BUFFER_TOKENS_HARD_THRESHOLD
+    from tests.unittest.test_pr_reviewer_prompt_contract import _referenced_variables
+
+    prompts = get_settings().pr_review_prompt
+    handler = SimpleNamespace(system=prompts.system, user=prompts.user,
+                              count_tokens=lambda text, force_accurate=False: agentic_context._count_tokens(text))
+    variables = dict.fromkeys(_referenced_variables("system") | _referenced_variables("user"), "")
+    variables.update(agent_context="", previous_findings=[], num_max_findings=3, related_tickets=[],
+                     related_tickets_omitted=0, agent_context_begin="<<<B>>>", agent_context_end="<<<E>>>")
+    diff = _diff("small.py", "big.py") * 20
+    small, big = _block("small.py", lines=3), _block("big.py", lines=300)
+    block = agentic_context._pack_sections([*agentic_context._sections(small), *agentic_context._sections(big)],
+                                           10**6)
+    fit_kwargs = {"ai_handler": None, "default_output_tokens": OUTPUT_BUFFER_TOKENS_HARD_THRESHOLD,
+                  "preserve_minimum": True, "require_full_text": True}
+    probe = AttemptTokenBudget("m", handler, handler, 10**7)
+    diff_only = probe.fit_prompt_variable(variables, "diff", diff, **fit_kwargs).input_tokens
+    with_small = probe.fit_prompt_variable(dict(variables, diff=diff), "agent_context",
+                                           agentic_context._pack_sections(agentic_context._sections(small), 10**6),
+                                           **fit_kwargs).input_tokens
+    window = diff_only + OUTPUT_BUFFER_TOKENS_HARD_THRESHOLD + room
+    if room == 60:
+        window += with_small - diff_only  # room for the small file, never for the big one
+    budget = AttemptTokenBudget("m", handler, handler, window)
+
+    text = _fitting_reviewer(block)._fit_agent_context("m", budget, variables, diff)
+
+    fitted = budget.fit_prompt_variable(dict(variables, agent_context=text), "diff", diff, **fit_kwargs)
+    assert fitted.optional_text == diff  # the diff is never what gives way
+    if room == 0:
+        assert text == ""
+    elif room == 60:
+        assert "File: small.py" in text and "File: big.py" not in text
+    else:
+        assert text == block
+    assert ("<<<B>>>" in fitted.user_prompt) == bool(text)
+
+
+async def test_prediction_sends_the_fitted_block(monkeypatch):
+    """_get_prediction fits the block per call and sends it with the diff."""
+    from pr_agent.commands.pr_reviewer import PRReviewer
+
+    reviewer = _fitting_reviewer(_block("a.py", "b.py"))
+    reviewer.vars = {"agent_context": "", "diff": ""}
+    reviewer.patches_diff = _diff("a.py")
+    sent = {}
+
+    class Budget(_Budget):
+        def fit_prompt_variable(self, variables, name, text, **kwargs):
+            fitted = super().fit_prompt_variable(dict(variables, diff=variables.get("diff") or text), name, text)
+            if name == "diff":
+                sent["context"] = variables["agent_context"]
+            return fitted
+
+    async def completion(**kwargs):
+        return "review", "stop"
+
+    monkeypatch.setattr(PRReviewer, "_review_attempt_budget", lambda self, model: Budget(10**6))
+    reviewer.ai_handler = SimpleNamespace(chat_completion=completion)
+    assert await reviewer._get_prediction("m") == "review"
+    assert "File: a.py" in sent["context"] and "File: b.py" not in sent["context"]
+    assert reviewer.vars["agent_context"] == ""  # shared state is not mutated per call
 
 
 # --- config security ---------------------------------------------------------------------------

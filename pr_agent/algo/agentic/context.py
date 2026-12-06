@@ -9,6 +9,7 @@ import re
 
 from pr_agent.algo.agentic.settings import PRODUCER_CHANGED_FILES, PRODUCER_EXPLORE, load_settings
 from pr_agent.algo.file_filter import filter_ignored
+from pr_agent.algo.git_patch_processing import quote_diff_filename
 from pr_agent.algo.language_handler import filter_bad_extensions
 from pr_agent.algo.setting_utils import _as_bool_setting
 from pr_agent.algo.token_budget import clip_tokens, get_max_tokens
@@ -23,6 +24,8 @@ _HEADER = "Full content of changed files at the PR head (line-numbered):"
 _SECTION_PREFIX = "File: "
 # Every content line starts with a line number, so a section boundary cannot occur inside a file.
 _SECTION_SPLIT = re.compile(r"\n\n(?=File: )")
+# Each file's patch in the review diff starts with this label line, followed by quote_diff_filename(path).
+DIFF_FILE_LABEL = "## File: "
 
 
 def _context_max_tokens() -> int:
@@ -122,6 +125,10 @@ async def build_agent_context(reviewer, diff_files) -> str:
         return ""
 
 
+def _sections(text: str) -> list[str]:
+    return [part for part in _SECTION_SPLIT.split(text) if part.startswith(_SECTION_PREFIX)]
+
+
 def clip_agent_context(text: str, model: str) -> str:
     """Fit ``text`` to the configured cap and 25% of ``model``'s prompt budget, dropping whole files."""
     if not text:
@@ -132,13 +139,33 @@ def clip_agent_context(text: str, model: str) -> str:
         limit = min(limit, int(get_max_tokens(model) * MODEL_WINDOW_SHARE))
     except Exception:
         get_logger().warning(f"agentic_review: no input window for {model}, using configured cap")
+    return clip_agent_context_tokens(text, limit)
+
+
+def clip_agent_context_tokens(text: str, limit: int) -> str:
+    """Fit ``text`` to ``limit`` tokens: whole files for the changed-files block, whole lines for explorer notes."""
+    if not text or limit <= 0:
+        return ""
     try:
         if _count_tokens(text) <= limit:
             return text
         if not text.startswith(_HEADER):  # explorer notes: cut at a line boundary
             return clip_tokens(text, limit, delete_last_line=True)
-        sections = [part for part in _SECTION_SPLIT.split(text) if part.startswith(_SECTION_PREFIX)]
-        return _pack_sections(sections, limit)
+        return _pack_sections(_sections(text), limit)
     except Exception:
         get_logger().warning("agentic_review: clipping failed, dropping context", exc_info=True)
         return ""
+
+
+def select_agent_context_for_diff(text: str, diff: str) -> str:
+    """Keep the changed-files sections whose patch is in ``diff`` (one prompt or one chunk).
+
+    Explorer notes describe the PR as a whole (callers live in other files), so they are kept whole.
+    """
+    if not text or not text.startswith(_HEADER):
+        return text
+    labels = {line.removeprefix(DIFF_FILE_LABEL) for line in (diff or "").splitlines()
+              if line.startswith(DIFF_FILE_LABEL)}
+    kept = [section for section in _sections(text)
+            if quote_diff_filename(section.split("\n", 1)[0].removeprefix(_SECTION_PREFIX)) in labels]
+    return "\n\n".join([_HEADER, *kept]) if kept else ""

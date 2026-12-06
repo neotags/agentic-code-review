@@ -97,14 +97,17 @@ thrashes rather than failing, and `index_timeout_sec` is what stops it.
 
 ## How the block is used
 
-- Files are kept or dropped whole, never cut part-way, and explorer notes are cut at a line boundary. For each model
-  attempt the block is fitted again to 25% of that model's prompt budget (which honours `config.max_model_tokens`).
-- If the prompt still does not fit, the block is dropped for that attempt and the review runs on the diff alone.
-- The content is written by the PR author or derived from it, so it goes in the user prompt as untrusted data
-  inside unpredictable boundary markers, like commit messages.
-
-The block shares the prompt budget with the diff. On a PR close to the budget, enabling it can leave more files in
-the "not reviewed" list, and in chunked reviews every chunk carries the whole block.
+- **The diff comes first.** The diff is packed as if the block did not exist, so enabling the feature never moves a
+  file into the "not reviewed" list. The block only gets the room each review call leaves after the diff and its
+  file notices.
+- **Caps:** the block is capped at `context_max_tokens` and at 25% of each model's prompt budget (which honours
+  `config.max_model_tokens`). Both caps are applied again for every model attempt.
+- **Chunked reviews:** with `changed_files`, each chunk only carries the files whose patch is in that chunk. Explorer
+  notes cover the whole PR, so every chunk gets them, as far as its room allows.
+- **Clipping:** files are kept or dropped whole, never cut part-way, and explorer notes are cut at a line boundary.
+  If no room is left, the call runs on the diff alone.
+- **Untrusted data:** the content is written by the PR author or derived from it, so it goes in the user prompt as
+  untrusted data inside unpredictable boundary markers, like commit messages.
 
 ## Configuration
 

@@ -121,11 +121,11 @@ sites and contracts of changed symbols; do not report issues in unchanged code.
   `min(context_max_tokens, 25% of that model's input window)`, because a fallback
   model may have a smaller window than the primary. Without this, an oversized
   block makes `require_input_capacity` raise and burns the whole fallback chain.
-- Ordering matters: `_prepare_prediction` builds `self.vars` from
-  `_raw_prompt_vars` and then calls `fit_related_tickets_to_prompt_budget`, which
-  measures all vars. Clip `agent_context` in the raw-vars copy **before** that
-  call (and in the `previous_findings=""` retry branch too), not in `self.vars`
-  afterwards, otherwise the fit sees the unclipped block.
+- The diff comes first (resolves open item 8): `_prepare_prediction` keeps the
+  clipped block in `_attempt_agent_context` and fits `self.vars` with
+  `agent_context=""`, so diff packing and chunk planning never spend tokens on it.
+  `_get_prediction` then fits the block into the room each call leaves (see
+  Implementation status).
 - `fit_related_tickets_to_prompt_budget` itself needs no change.
 
 ## Phase 0 — changed-file context (no clone, no loop)
@@ -476,9 +476,9 @@ Unit (`tests/unittest/`):
   arguments (`/review --agentic_review.*`) and per-directory config cannot either.
 - Gating: untrusted author / fork PR without `allow_fork_prs` gets `""`; PR with
   no analyzable files, `diff_files is None` or empty gets `""` without cloning.
-- Ordering: `agent_context` is clipped in the raw vars before
-  `fit_related_tickets_to_prompt_budget` (including the `previous_findings=""`
-  retry path).
+- Budget: the diff is packed without the block; each call gets only its own
+  changed-files sections, clipped to the room the call leaves, and the diff never
+  gives way.
 - Concurrency: semaphore bounds parallel runs; chunked review does not trigger
   repeated exploration; per-commit mode explores once unless
   `per_commit_exploration`; `_review_as_one` re-entry does not re-clone or leak.
@@ -558,6 +558,16 @@ clear win.
 
   So `index_timeout_sec` is the guard against a thrashing index, and the pod limit must leave about 1 GB of
   headroom per concurrent run.
+- **Open item 8 is resolved: the diff comes first.**
+  - `_prepare_prediction` clips the block per attempt into `_attempt_agent_context` and builds the prompt budget
+    with `agent_context=""`, so diff packing and chunk planning never see the block.
+  - `_get_prediction` (once per call, so per chunk) runs `_fit_agent_context`:
+    - it keeps the changed-files sections whose `## File:` label is in that call's diff (explorer notes are kept
+      whole, because their facts are about other files);
+    - it clips the block to the room the rendered request leaves (whole files, or whole lines for notes);
+    - it verifies the exact request with the model's tokenizer, shrinking the room by 20% up to 4 times.
+  - No room means no block, and the diff never gives way. This replaces the earlier retry that shed the block only
+    after a budget overflow.
 - Still open: a measurement on a repo much larger than this one, and the sre-gitops/ECR items (the image build and
   push, plus pod memory and `/tmp` sizing).
 
@@ -581,3 +591,4 @@ clear win.
    and in chunked mode every chunk carries the whole block. Options: size the block
    from the budget left after diff packing, and/or include only files whose patch is
    in that prompt or chunk. Decide before phase 1, whose notes have the same problem.
+   **Resolved:** both options are implemented (see Implementation status).

@@ -9,7 +9,12 @@ from functools import partial
 from openai import APIError
 from pydantic import ValidationError
 
-from pr_agent.algo.agentic import build_agent_context, clip_agent_context
+from pr_agent.algo.agentic import (
+    build_agent_context,
+    clip_agent_context,
+    clip_agent_context_tokens,
+    select_agent_context_for_diff,
+)
 from pr_agent.algo.agentic.workspace import close_agentic_run
 from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
 from pr_agent.algo.ai_handlers.litellm_ai_handler import LiteLLMAIHandler
@@ -142,6 +147,9 @@ from pr_agent.log import get_logger
 from pr_agent.servers.help import HelpMessage
 
 MAX_REVIEW_COVERAGE_FILES = 50
+# Fitting the agentic block into the room a review call leaves: verify attempts, and the shrink per failed one.
+AGENT_CONTEXT_FIT_ATTEMPTS = 4
+AGENT_CONTEXT_SHRINK = 0.8
 
 # Include the older "Review effort: 3/5" and "Review effort [1-5]: 3" spellings.
 _REVIEW_EFFORT_LABEL_RE = re.compile(r"review effort(?::? [1-5]/5| \[1-5\]: [1-5])")
@@ -1578,10 +1586,12 @@ class PRReviewer:
         raw_prompt_vars = getattr(self, "_raw_prompt_vars", getattr(self, "vars", None))
         ai_handler = getattr(self, "ai_handler", None)
         await prepare_model_token_limits(ai_handler, model)
+        # The agentic block is clipped per attempt (a fallback model may have a smaller window) and kept out of the
+        # fixed prompt, so it never takes diff budget: _get_prediction fits it into what each call leaves.
+        self._attempt_agent_context = ""
         if raw_prompt_vars is not None and raw_prompt_vars.get("agent_context"):
-            # Clip per attempt: a fallback model may have a smaller window. Do it before the budget fit measures vars.
-            raw_prompt_vars = dict(
-                raw_prompt_vars, agent_context=clip_agent_context(raw_prompt_vars["agent_context"], model))
+            self._attempt_agent_context = clip_agent_context(raw_prompt_vars["agent_context"], model)
+            raw_prompt_vars = dict(raw_prompt_vars, agent_context="")
         output_token_reserve = getattr(
             ai_handler, "get_output_token_reserve", None
         )
@@ -1597,31 +1607,19 @@ class PRReviewer:
                     output_token_reserve=output_token_reserve,
                 )
             except FallbackEligibleError:
-                # Shed optional context in order (agentic context first, then earlier findings) until the
-                # prompt fits; agent_context is fail-open, so it must never be what fails the review.
-                retries = []
-                if raw_prompt_vars.get("agent_context"):
-                    retries.append(("Codebase context", {"agent_context": ""}))
-                if raw_prompt_vars.get("previous_findings"):
-                    retries.append(("Earlier findings", {"agent_context": "", "previous_findings": ""}))
-                if not retries:
+                # Earlier findings are optional context: shed them before failing the attempt.
+                if not raw_prompt_vars.get("previous_findings"):
                     raise
-                for index, (label, overrides) in enumerate(retries):
-                    get_logger().warning(f"{label} does not fit the prompt budget for {model}, omitting it")
-                    try:
-                        self.vars, self.token_handler = fit_related_tickets_to_prompt_budget(
-                            self.git_provider.pr,
-                            dict(raw_prompt_vars, **overrides),
-                            get_settings().pr_review_prompt.system,
-                            get_settings().pr_review_prompt.user,
-                            model,
-                            ai_handler=ai_handler,
-                            output_token_reserve=output_token_reserve,
-                        )
-                        break
-                    except FallbackEligibleError:
-                        if index == len(retries) - 1:
-                            raise
+                get_logger().warning(f"Earlier findings do not fit the prompt budget for {model}, omitting them")
+                self.vars, self.token_handler = fit_related_tickets_to_prompt_budget(
+                    self.git_provider.pr,
+                    dict(raw_prompt_vars, previous_findings=""),
+                    get_settings().pr_review_prompt.system,
+                    get_settings().pr_review_prompt.user,
+                    model,
+                    ai_handler=ai_handler,
+                    output_token_reserve=output_token_reserve,
+                )
         chunking_enabled = get_settings().pr_reviewer.get("enable_large_pr_chunking", False)
         diff_kwargs = {
             "add_line_numbers_to_hunks": True,
@@ -2001,6 +1999,45 @@ class PRReviewer:
                 record_model_used(model, is_fallback=model != self._chunked_primary_model)
         return True
 
+    def _fit_agent_context(self, model: str, budget: AttemptTokenBudget, variables: dict, patches_diff: str) -> str:
+        """Return the agentic block for one review call, or ``""``; never fails the call.
+
+        The diff (and its file notices) was packed without the block, so the block only gets the room this call
+        leaves, and the changed-files block keeps only files whose patch is in this call (a chunk carries its own
+        files, not the whole block).
+        """
+        text = select_agent_context_for_diff(getattr(self, "_attempt_agent_context", ""), patches_diff or "")
+        if not text:
+            return ""
+        attempt = dict(variables, diff=patches_diff)
+        fit_kwargs = {"ai_handler": self.ai_handler, "default_output_tokens": OUTPUT_BUFFER_TOKENS_HARD_THRESHOLD,
+                      "preserve_minimum": True, "require_full_text": True}
+        try:
+            limit = budget.input_token_limit(OUTPUT_BUFFER_TOKENS_HARD_THRESHOLD, preserve_minimum=True)
+            room = limit - budget.fit_prompt_variable(attempt, "agent_context", "", **fit_kwargs).input_tokens
+            # The block is measured with the context tokenizer and the request with the model's, so verify the
+            # exact request and shrink the room until it fits.
+            for _ in range(AGENT_CONTEXT_FIT_ATTEMPTS):
+                candidate = clip_agent_context_tokens(text, room)
+                if not candidate:
+                    break
+                try:
+                    budget.fit_prompt_variable(attempt, "agent_context", candidate, **fit_kwargs)
+                except FallbackEligibleError:
+                    room = int(room * AGENT_CONTEXT_SHRINK)
+                    continue
+                if candidate != text:
+                    get_logger().info(f"agentic_review: context clipped to the room left by the diff for {model}",
+                                      artifact={"chars": len(text), "kept_chars": len(candidate)})
+                return candidate
+        except FallbackEligibleError:
+            pass  # the diff alone does not fit; the caller reports that
+        except Exception as error:
+            get_logger().warning(f"agentic_review: fitting the context failed: {type(error).__name__}")
+            return ""
+        get_logger().info(f"agentic_review: no room left by the diff for the context for {model}, omitting it")
+        return ""
+
     async def _get_prediction(self, model: str, patches_diff: str | None = None) -> str:
         """
         Generate an AI prediction for the pull request review.
@@ -2016,6 +2053,7 @@ class PRReviewer:
         variables = copy.deepcopy(self.vars)
         patches_diff = self.patches_diff if patches_diff is None else patches_diff
         budget = self._review_attempt_budget(model)
+        variables["agent_context"] = self._fit_agent_context(model, budget, variables, patches_diff)
         fitted = budget.fit_prompt_variable(
             variables,
             "diff",
