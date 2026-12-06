@@ -22,14 +22,14 @@ on:
       - pyproject.toml
       - uv.lock
       - .dockerignore
-      - .github/workflows/fork-images.yml
+      - .github/workflows/build-image.yml
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: fork-images-${{ github.ref }}
+  group: build-image-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -77,7 +77,7 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
             push=false
             platforms=linux/amd64
-            tags="fork-images:${TARGET}"
+            tags="build-image:${TARGET}"
           else
             push=true
             platforms=linux/amd64,linux/arm64
