@@ -137,13 +137,25 @@ async def test_run_command_timeout_kills_grandchildren(tmp_path):
                                   timeout=1.5, max_bytes=1000)
     grandchild = int(pid_file.read_text())
     for _ in range(50):
-        try:
-            os.kill(grandchild, 0)
-        except ProcessLookupError:
+        if not _running(grandchild):
             break
         await asyncio.sleep(0.05)
     else:
         pytest.fail("grandchild survived the timeout")
+
+
+def _running(pid: int) -> bool:
+    """Whether ``pid`` still runs. A killed orphan whose new parent does not reap it (pytest as PID 1 in a
+    container) stays a zombie, which signal 0 still reaches, so a zombie counts as gone."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:
+        with open(f"/proc/{pid}/stat") as stat:
+            return stat.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return True  # no /proc (macOS): signal 0 succeeding means it runs; launchd reaps orphans
 
 
 # --- clone -------------------------------------------------------------------------------------
