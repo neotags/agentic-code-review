@@ -1,4 +1,4 @@
-name: Fork images
+name: Build Image
 
 # Builds this fork's service images and pushes them to GitHub Container Registry with the workflow token, so
 # no registry secret is needed. The upstream release pipeline (publish.yml) needs the upstream project's Docker
