@@ -4,7 +4,8 @@ import copy
 from types import SimpleNamespace
 
 import pytest
-from jinja2 import Environment, StrictUndefined
+from jinja2 import StrictUndefined
+from jinja2.sandbox import SandboxedEnvironment
 from starlette_context import context, request_cycle_context
 
 from pr_agent.algo.agentic import build_agent_context, clip_agent_context
@@ -124,12 +125,11 @@ def test_prompt_renders_with_and_without_agent_context(agent_context):
     names = _referenced_variables("system") | _referenced_variables("user")
     assert "agent_context" in names
     variables = dict.fromkeys(names, "")
-    variables.update(agent_context=agent_context)
-    env = Environment(undefined=StrictUndefined)
+    variables.update(agent_context=agent_context, agent_context_begin="<<<BEGIN>>>", agent_context_end="<<<END>>>")
+    # The same sandboxed, non-escaping renderer the review request uses (prompts are plain text, not HTML).
+    env = SandboxedEnvironment(undefined=StrictUndefined)
     user = env.from_string(get_settings().pr_review_prompt.user).render(variables)
     system = env.from_string(get_settings().pr_review_prompt.system).render(variables)
-    variables.update(agent_context_begin="<<<BEGIN>>>", agent_context_end="<<<END>>>")
-    user = env.from_string(get_settings().pr_review_prompt.user).render(variables)
     # PR-head content is untrusted: only in the user prompt, inside unpredictable boundary markers.
     assert "CONTEXT-MARKER" not in system
     assert ("<<<BEGIN>>>\nCONTEXT-MARKER\n<<<END>>>" in user) == bool(agent_context)

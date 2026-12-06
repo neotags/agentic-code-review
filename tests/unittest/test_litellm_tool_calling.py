@@ -10,7 +10,11 @@ from litellm.types.utils import ChatCompletionDeltaToolCall, Delta, Function, Mo
 import pr_agent.algo.ai_handlers.litellm_ai_handler as litellm_handler
 from pr_agent.algo.ai_handlers.base_ai_handler import BaseAiHandler
 from pr_agent.algo.ai_handlers.tool_calling import ToolCompletion, ToolsUnsupportedError
-from tests.unittest.test_litellm_chat_completion_core import FakeSettings, isolate_aws_environment  # noqa: F401
+from tests.unittest import test_litellm_chat_completion_core as chat_core
+from tests.unittest.test_litellm_chat_completion_core import FakeSettings
+
+# The core suite's autouse fixture keeps the host's AWS credentials out of every test here too.
+isolate_aws_environment = chat_core.isolate_aws_environment
 
 TOOLS = [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}]
 MESSAGES = [{"role": "system", "content": "explore"}, {"role": "user", "content": "PR"}]

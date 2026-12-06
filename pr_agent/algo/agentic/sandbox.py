@@ -76,7 +76,7 @@ def _kill_group(process) -> None:
     try:
         os.killpg(process.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
-        pass
+        pass  # the group is already gone (or its leader was reaped and the id reused): nothing left to kill
 
 
 async def _read_capped(process, max_bytes: int) -> bytes:
