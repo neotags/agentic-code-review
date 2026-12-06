@@ -40,6 +40,14 @@ class ExploreResult:
     tool_calls: dict = field(default_factory=dict)
 
 
+def _explored(content: str | None, tool_counts: dict) -> str:
+    """Notes count only if at least one tool ran; otherwise they could only restate or guess from the diff."""
+    if not tool_counts:
+        get_logger().info("agentic_review: explorer answered without calling a tool; notes dropped")
+        return ""
+    return content or ""
+
+
 def _tool_message(call: dict, content: str) -> dict:
     return {"role": "tool", "tool_call_id": call.get("id") or "", "content": content}
 
@@ -59,15 +67,18 @@ async def explore(handler, model: str, system: str, user: str, registry, budget:
         budget.add(response.usage)
         messages.append(response.message)
         if not response.tool_calls:
-            return ExploreResult(response.content, budget, tool_counts)
+            return ExploreResult(_explored(response.content, tool_counts), budget, tool_counts)
         for call in response.tool_calls:  # sequential: tools share one checkout and are cheap
             name = (call.get("function") or {}).get("name") or "?"
             tool_counts[name] = tool_counts.get(name, 0) + 1
             messages.append(_tool_message(call, await registry.dispatch(call)))
     get_logger().info("agentic_review: explorer budget reached",
                       artifact={"iterations": budget.iterations, "tool_calls": json.dumps(tool_counts)})
+    if not tool_counts:
+        # Less time was left than the final-turn reserve, so no tool ran: a final call could only guess from the diff.
+        return ExploreResult("", budget, tool_counts)
     messages.append({"role": "user", "content": BUDGET_REACHED_MESSAGE})
     timeout = max(budget.remaining_sec(), 1.0)
     response = await asyncio.wait_for(handler.chat_completion_with_tools(model, messages, None), timeout)
     budget.add(response.usage)
-    return ExploreResult(response.content, budget, tool_counts)
+    return ExploreResult(_explored(response.content, tool_counts), budget, tool_counts)

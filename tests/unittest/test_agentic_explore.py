@@ -289,8 +289,10 @@ async def test_code_search_argv_keeps_model_text_out_of_flag_positions(repo, mon
     result = await tools.code_search(repo, {"pattern": "--pre=/bin/sh", "globs": ["--pre=x"]})
     argv = captured["argv"]
     assert argv[argv.index("-e") + 1] == "--pre=/bin/sh"
-    assert argv[argv.index("--glob") + 1] == "--pre=x"
+    assert argv[len(argv) - 1 - argv[::-1].index("--glob") + 1] == "--pre=x"  # the model's glob, after ours
     assert "--no-config" in argv and argv[-2:] == ["--", "."]
+    assert "--hidden" in argv and "--no-ignore" in argv
+    assert {"!.git", "!.codegraph"} <= {argv[i + 1] for i, arg in enumerate(argv) if arg == "--glob"}
     assert result == "src/a.py:3: line 3"  # deny-listed hits are dropped
     assert captured["env"]["HOME"] == repo.home
 
@@ -298,6 +300,21 @@ async def test_code_search_argv_keeps_model_text_out_of_flag_positions(repo, mon
 @pytest.mark.skipif(not HAS_RG, reason="ripgrep is not installed")
 async def test_code_search_runs_ripgrep(repo):
     assert "src/a.py:7: line 7" in await tools.code_search(repo, {"pattern": r"^line 7$"})
+
+
+@pytest.mark.skipif(not HAS_RG, reason="ripgrep is not installed")
+async def test_code_search_sees_hidden_and_ignored_files_but_not_secrets(repo):
+    root = Path(repo.repo_dir)
+    (root / ".github" / "workflows").mkdir(parents=True)
+    (root / ".github" / "workflows" / "ci.yml").write_text("run: deploy_marker\n")
+    (root / "src" / "b.py").write_text("deploy_marker = 1\n")
+    (root / ".gitignore").write_text("src/\n")  # PR-author controlled: must not hide tracked code
+    (root / ".env").write_text("deploy_marker=SECRET\n")
+    (root / ".git").mkdir()
+    (root / ".git" / "HEAD").write_text("deploy_marker\n")
+    found = await tools.code_search(repo, {"pattern": "deploy_marker"})
+    assert ".github/workflows/ci.yml:1:" in found and "src/b.py:1:" in found
+    assert "SECRET" not in found and ".git/" not in found
 
 
 async def test_registry_reports_unknown_tools_and_bad_json(repo):
@@ -363,11 +380,19 @@ async def test_loop_exhaustion_forces_one_tool_less_final_call(repo, max_iterati
     assert handler.calls[-1]["messages"][-1]["content"] == BUDGET_REACHED_MESSAGE
 
 
-async def test_loop_wall_clock_exhaustion_skips_straight_to_final(repo):
-    handler = ScriptedHandler([_turn(content="final")])
+async def test_loop_without_time_for_a_tool_turn_makes_no_model_call(repo):
+    """Less time left than the final-turn reserve: no tool can run, so there is nothing to write notes from."""
+    handler = ScriptedHandler([])
     result = await explore(handler, "m", "s", "u", ToolRegistry.build(repo, ["read_file"]),
                            Budget(5, 10_000, time.monotonic() + 5), final_turn_reserve_sec=20)
-    assert result.notes == "final" and len(handler.calls) == 1 and handler.calls[0]["tools"] is None
+    assert result.notes == "" and handler.calls == []
+
+
+async def test_loop_drops_notes_written_without_any_tool_call(repo):
+    handler = ScriptedHandler([_turn(content="- guessed from the diff `src/a.py:1`")])
+    result = await explore(handler, "m", "s", "u", ToolRegistry.build(repo, ["read_file"]),
+                           Budget(5, 10_000, time.monotonic() + 60))
+    assert result.notes == "" and len(handler.calls) == 1
 
 
 # --- notes -------------------------------------------------------------------------------------

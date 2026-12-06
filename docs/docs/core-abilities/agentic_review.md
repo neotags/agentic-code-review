@@ -40,7 +40,7 @@ The explorer runs once per review, before the review call:
    which other files depend on it, and adds that list to the explorer's first message. No model call is made for
    this.
 3. A model (`agentic_review.model`, or `config.model`) calls read-only tools:
-   - `code_search` (ripgrep), `read_file` and `list_files`;
+   - `code_search` (ripgrep, including hidden and git-ignored files), `read_file` and `list_files`;
    - when the index was built, also `codegraph_explore` (the relevant symbols' source, callers and tests in one
      call), `codegraph_callers` and `codegraph_impact`.
 
@@ -48,7 +48,8 @@ The explorer runs once per review, before the review call:
    (`.env*`, `*.pem`, `*.key`, ...) are refused, and so is the index directory.
 4. Its Markdown notes must cite `path:line` for every fact. PR-Agent drops any note line whose location does not
    exist in the clone (files without an extension, such as `Makefile:40`, are checked too) and any bullet that cites
-   no location, then caps the notes at `context_max_tokens`. The explorer transcript is discarded.
+   no location, then caps the notes at `context_max_tokens`. The explorer transcript is discarded. Notes written
+   without a single tool call (for example when the clone and index used up the time) are dropped too.
 
 Codegraph is optional. The index is skipped in four cases: the binary is missing, the checkout has more than
 `index_max_files` tracked files, the index build fails, or it runs past its time limit. That limit is

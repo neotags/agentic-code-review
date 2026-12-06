@@ -96,7 +96,10 @@ async def code_search(ctx: ToolContext, args: dict) -> str:
         globs = [globs]
     if not isinstance(globs, list) or len(globs) > MAX_GLOBS:
         raise ToolError(f"globs must be a list of at most {MAX_GLOBS} strings")
-    argv = [shutil.which("rg"), "--json", "--no-config", "-C", "2", "--max-count", "20",
+    # Search hidden paths (.github/) and ignored ones too: the PR author controls .gitignore, so ignore rules could
+    # hide tracked code. Secret-looking hits are still dropped by the is_denied filter below.
+    argv = [shutil.which("rg"), "--json", "--no-config", "--hidden", "--no-ignore", "--glob", "!.git",
+            "--glob", "!.codegraph", "-C", "2", "--max-count", "20",
             "--max-filesize", "1M", "--max-columns", "300", "-e", pattern]
     for glob in globs:
         argv += ["--glob", _validated_text(glob, "glob", MAX_GLOB_CHARS)]
