@@ -11,6 +11,9 @@ change against the code around it and not only against its hunks. The block come
 - `explore`: a clone of the PR head and a read-only, tool-calling explorer that looks up callers, contracts and
   tests of the changed code and writes cited notes for the reviewer.
 
+`/improve` runs `/review`, so it gets the same block. When an automatic command list names both, they
+run as one review, which explores once.
+
 The block is additive and fail-open. When the feature is off the prompt is unchanged. If building the block fails,
 or no changed file qualifies, the review runs on the diff alone.
 

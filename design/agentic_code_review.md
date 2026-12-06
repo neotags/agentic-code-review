@@ -5,7 +5,7 @@ Date: 2026-12-01
 Baseline: commit `5fd4b10a7` on `feat/agentic_code_review` (`pr_agent/commands/`, not `pr_agent/tools/`). Line numbers below were checked against it and must be re-checked before implementing. Note: `pyproject.toml` declares version `0.49.0`, not 0.51.0; the "v0.51.0" wording in earlier drafts must not be used as a reference point.
 Goal: a review agent that pulls the context it needs (codebase, Jira, Confluence, knowledge base) and uses it to judge the change, with findings tied to cited evidence.
 Scope: `/review` (PRReviewer) on webhook deployments (`github_app`, `gitlab_webhook`)
-Out of scope for now: `/improve` (it also runs `/review`), `/ask`. External knowledge sources (Jira/Confluence/KB via MCP) are phase 2 but their design is fixed here so phase 1 does not block them.
+Out of scope for now: `/ask`. `/improve` needs nothing of its own: it is an alias of `/review` (see open item 7). External knowledge sources (Jira/Confluence/KB via MCP) are phase 2 but their design is fixed here so phase 1 does not block them.
 
 ## Decisions (from design review)
 
@@ -585,6 +585,14 @@ clear win.
    (cgroup-only vs `prlimit` wrapper), tested with a large repo.
 7. Whether the `/improve` path (which also runs `/review`) should get exploration
    or reuse the review's `agent_context`.
+   **Resolved, no code needed:** `/improve` and `/improve_code` map to `PRReviewer` in
+   `command_registry.py`, so they get the same `agent_context` as `/review`. A command
+   list naming both (`pr_commands`, `push_commands`, the GitHub Action's
+   `auto_review`/`auto_improve`) is reduced to one `/review` by
+   `dedupe_review_commands` in every server, including `github_app`,
+   `github_action_runner` and `gitlab_webhook`, the only ones that can explore. One
+   PR event therefore explores at most once. A separate manual `/improve` comment is
+   a separate review run with its own clone, like a second `/review`.
 8. Budget competition (found in phase 0 review): `agent_context` is added before the
    diff is packed, so its tokens come out of the diff budget. On PRs near the limit,
    hunks move to `remaining_files_list` while their full content sits in the block,
