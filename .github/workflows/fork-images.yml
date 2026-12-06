@@ -43,6 +43,8 @@ jobs:
       packages: write
       id-token: write
       attestations: write
+      # Lets the attestation step also record the image in the organization's artifact metadata.
+      artifact-metadata: write
     strategy:
       fail-fast: false
       matrix:
