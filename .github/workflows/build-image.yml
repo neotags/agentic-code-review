@@ -51,8 +51,6 @@ jobs:
         target:
           - github_app
           - gitlab_webhook
-          - github_app_agentic
-          - gitlab_webhook_agentic
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -122,7 +120,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=fork-${{ matrix.target }}
 
       - name: Check the agentic tools in the image
-        if: steps.meta.outputs.push != 'true' && endsWith(matrix.target, '_agentic')
+        if: steps.meta.outputs.push != 'true'
         env:
           IMAGE: ${{ steps.meta.outputs.tags }}
         shell: bash

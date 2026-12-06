@@ -73,14 +73,15 @@ add latency before the review call, and the review still has to finish within th
 
 ### Docker images
 
-The `github_app_agentic` and `gitlab_webhook_agentic` targets of `docker/Dockerfile` are the `github_app` and
-`gitlab_webhook` images plus [ripgrep](https://github.com/BurntSushi/ripgrep) and
-[codegraph](https://github.com/colbymchenry/codegraph) under `/opt/agentic/bin`, with codegraph telemetry turned off.
-Both are official release builds for `linux/amd64` and `linux/arm64`, pinned by version and SHA-256. codegraph adds
-about 300 MB, so the default images do not include them.
+The `github_app` and `gitlab_webhook` targets of `docker/Dockerfile` include
+[ripgrep](https://github.com/BurntSushi/ripgrep) and [codegraph](https://github.com/colbymchenry/codegraph) under
+`/opt/agentic/bin`, with codegraph telemetry turned off. Both are official release builds for `linux/amd64` and
+`linux/arm64`, pinned by version and SHA-256. codegraph adds about 300 MB to these two images. The other service
+images do not include the tools, because the explorer runs only on GitHub and GitLab. The tools stay idle unless
+`agentic_review.enabled` is on.
 
 ```bash
-docker build -f docker/Dockerfile --target github_app_agentic -t pr-agent:github_app_agentic .
+docker build -f docker/Dockerfile --target github_app -t pr-agent:github_app .
 ```
 
 Clones are written to the system temporary directory, so give the container a size-limited volume there (for

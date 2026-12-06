@@ -25,7 +25,7 @@ ENV PYTHONPATH=/app
 # builds pinned by version and SHA-256 (from each release's published checksums) for the two
 # architectures we build; the build fails on a checksum mismatch or an unsupported architecture.
 # codegraph ships its own Node runtime and needs glibc >= 2.34, libstdc++ and libgcc_s, which
-# the Debian base provides. Only the *_agentic targets below copy these in.
+# the Debian base provides. Only the github_app and gitlab_webhook targets below copy these in.
 FROM base AS agentic_tools
 ARG RIPGREP_VERSION=16.0.0
 ARG RIPGREP_SHA256_AMD64=54268ab4643c00a290a29b0086066d64b3f56236dd805ec64629a86f9bd29fd0
@@ -78,11 +78,7 @@ ENV PATH="/opt/agentic/bin:$PATH" \
     CODEGRAPH_TELEMETRY=0 \
     DO_NOT_TRACK=1
 
-FROM service AS github_app
-COPY pr_agent pr_agent
-CMD ["python", "-m", "gunicorn", "-k", "uvicorn_worker.UvicornWorker", "-c", "pr_agent/servers/gunicorn_config.py", "--forwarded-allow-ips", "*", "pr_agent.servers.github_app:app"]
-
-FROM service_agentic AS github_app_agentic
+FROM service_agentic AS github_app
 COPY pr_agent pr_agent
 CMD ["python", "-m", "gunicorn", "-k", "uvicorn_worker.UvicornWorker", "-c", "pr_agent/servers/gunicorn_config.py", "--forwarded-allow-ips", "*", "pr_agent.servers.github_app:app"]
 
@@ -104,11 +100,7 @@ COPY github_action/entrypoint.sh /
 RUN chmod +x /entrypoint.sh
 ENTRYPOINT ["/entrypoint.sh"]
 
-FROM service AS gitlab_webhook
-COPY pr_agent pr_agent
-CMD ["python", "-m", "gunicorn", "-k", "uvicorn_worker.UvicornWorker", "-c", "pr_agent/servers/gunicorn_config.py", "--forwarded-allow-ips", "*", "pr_agent.servers.gitlab_webhook:app"]
-
-FROM service_agentic AS gitlab_webhook_agentic
+FROM service_agentic AS gitlab_webhook
 COPY pr_agent pr_agent
 CMD ["python", "-m", "gunicorn", "-k", "uvicorn_worker.UvicornWorker", "-c", "pr_agent/servers/gunicorn_config.py", "--forwarded-allow-ips", "*", "pr_agent.servers.gitlab_webhook:app"]
 
