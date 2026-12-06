@@ -124,6 +124,26 @@ def test_remove_denied_files_keeps_code_and_git(ctx):
     assert os.path.exists(f"{repo}/pkg/core.py") and os.path.isdir(f"{repo}/.git")
 
 
+def _link_outside(ctx):
+    """Commit-style symlinks under harmless names that point at host files outside the clone."""
+    outside = os.path.join(os.path.dirname(ctx.repo_dir), "outside")
+    os.makedirs(os.path.join(outside, "dir"))
+    with open(os.path.join(outside, "secret.py"), "w") as f:
+        f.write("def leaked_host_secret():\n    return 'TOKEN'\n")
+    with open(os.path.join(outside, "dir", "inner.py"), "w") as f:
+        f.write("def leaked_dir_secret():\n    return 2\n")
+    os.symlink(os.path.join(outside, "secret.py"), os.path.join(ctx.repo_dir, "pkg", "notes.py"))
+    os.symlink(os.path.join(outside, "dir"), os.path.join(ctx.repo_dir, "linkdir"))
+    return outside
+
+
+def test_remove_denied_files_unlinks_symlinks_without_touching_targets(ctx):
+    outside = _link_outside(ctx)
+    assert remove_denied_files(ctx.repo_dir) == 4
+    assert not os.path.lexists(f"{ctx.repo_dir}/pkg/notes.py") and not os.path.lexists(f"{ctx.repo_dir}/linkdir")
+    assert os.path.isfile(f"{outside}/secret.py") and os.path.isfile(f"{outside}/dir/inner.py")
+
+
 async def test_build_index_reasons(ctx, monkeypatch):
     monkeypatch.setattr(codegraph.shutil, "which", lambda name: None)
     with pytest.raises(IndexUnavailable, match="missing_binary"):
@@ -233,6 +253,16 @@ async def test_real_codegraph_index_tools_and_seed(ctx):
     assert ".codegraph" not in await tools.list_files(ctx, {"glob": "*"})
     with pytest.raises(ToolError):
         await tools.read_file(ctx, {"path": ".codegraph/codegraph.db"})
+
+
+@needs_codegraph
+async def test_real_codegraph_never_indexes_symlink_targets(ctx):
+    """codegraph follows a symlinked file, so the links are removed before the index is built."""
+    _link_outside(ctx)
+    await build_index(ctx.repo_dir, ctx.home, 60, 100)
+    for symbol in ("leaked_host_secret", "leaked_dir_secret"):
+        assert "pkg/notes.py" not in await tools.codegraph_impact(ctx, {"symbol": symbol})
+    assert "parse_config" in await tools.codegraph_explore(ctx, {"query": "parse_config"})
 
 
 @needs_codegraph

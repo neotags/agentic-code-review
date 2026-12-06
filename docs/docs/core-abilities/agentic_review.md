@@ -35,7 +35,8 @@ The explorer runs once per review, before the review call:
    header through the environment, never on a command line or in `.git/config`.
 2. If a codegraph tool is enabled and the `codegraph` binary is on `PATH`, PR-Agent indexes the clone with
    [codegraph](https://github.com/colbymchenry/codegraph). Any `.codegraph/` directory in the checkout is deleted
-   first, and so are secret-looking files, so they never reach the index. For each changed file it then asks the index
+   first, and so are secret-looking files and every symlink (codegraph would index a link's target), so they never
+   reach the index. For each changed file it then asks the index
    which other files depend on it, and adds that list to the explorer's first message. No model call is made for
    this.
 3. A model (`agentic_review.model`, or `config.model`) calls read-only tools:
@@ -46,7 +47,8 @@ The explorer runs once per review, before the review call:
    Tools run without a shell, with a scrubbed environment, inside the clone only. Symlinks and secret-looking files
    (`.env*`, `*.pem`, `*.key`, ...) are refused, and so is the index directory.
 4. Its Markdown notes must cite `path:line` for every fact. PR-Agent drops any note line whose location does not
-   exist in the clone, then caps the notes at `context_max_tokens`. The explorer transcript is discarded.
+   exist in the clone (files without an extension, such as `Makefile:40`, are checked too) and any bullet that cites
+   no location, then caps the notes at `context_max_tokens`. The explorer transcript is discarded.
 
 Codegraph is optional. The index is skipped in four cases: the binary is missing, the checkout has more than
 `index_max_files` tracked files, the index build fails, or it runs past its time limit. That limit is

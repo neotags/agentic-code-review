@@ -17,6 +17,17 @@ from pr_agent.log import get_logger
 _UNTRUSTED_TOOL_DIRS = (".codegraph",)
 
 
+def _remove_tree(path: str) -> None:
+    """Delete ``path`` without following it: a symlink (a checked-out ``.codegraph`` can be one) is unlinked."""
+    if os.path.islink(path):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass  # already gone: nothing to remove
+    else:
+        shutil.rmtree(path, ignore_errors=True)
+
+
 def _tree_size_bytes(root: str, limit: int) -> int:
     total = 0
     for directory, dirnames, filenames in os.walk(root):
@@ -55,7 +66,8 @@ class AgenticRun:
             self.head_sha = await asyncio.to_thread(
                 git_provider.clone_pr_head, repo_dir, git_env(self.home), timeout_sec)
             for name in _UNTRUSTED_TOOL_DIRS:
-                shutil.rmtree(os.path.join(repo_dir, name), ignore_errors=True)
+                # Off the event loop: a PR can commit a huge tree here, and this runs before the size check.
+                await asyncio.to_thread(_remove_tree, os.path.join(repo_dir, name))
             limit = max_size_mb * 1024 * 1024
             if await asyncio.to_thread(_tree_size_bytes, repo_dir, limit) > limit:
                 raise RuntimeError(f"checkout exceeds clone_max_size_mb={max_size_mb}")
@@ -67,13 +79,14 @@ class AgenticRun:
 
             self.clone_error = type(e).__name__
             get_logger().warning(f"agentic_review: clone failed: {redact_credentials(e)}")
-            shutil.rmtree(repo_dir, ignore_errors=True)
+            await asyncio.to_thread(shutil.rmtree, repo_dir, ignore_errors=True)
             return False
 
-    def close(self) -> None:
-        if self._tmp:
-            shutil.rmtree(self._tmp, ignore_errors=True)
-        self._tmp = self.repo_dir = None
+    async def close(self) -> None:
+        """Delete the clone off the event loop: it can be a checkout of up to ``clone_max_size_mb``."""
+        tmp, self._tmp, self.repo_dir = self._tmp, None, None
+        if tmp:
+            await asyncio.to_thread(shutil.rmtree, tmp, ignore_errors=True)
 
 
 def get_agentic_run(reviewer) -> AgenticRun:
@@ -84,8 +97,8 @@ def get_agentic_run(reviewer) -> AgenticRun:
     return run
 
 
-def close_agentic_run(reviewer) -> None:
+async def close_agentic_run(reviewer) -> None:
     run = getattr(reviewer, "_agentic_run", None)
     if run is not None:
-        run.close()
         reviewer._agentic_run = None
+        await run.close()

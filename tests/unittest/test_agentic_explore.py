@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -203,8 +204,25 @@ async def test_agentic_run_clones_once_removes_codegraph_and_cleans_up(origin, m
     assert not os.path.exists(os.path.join(repo_dir, ".codegraph"))
     provider.sha = "f" * 40  # a second call must reuse the checkout instead of cloning again
     assert await run.ensure_clone(provider, 30, 50) and run.repo_dir == repo_dir
-    run.close()
+    await run.close()
     assert not os.path.exists(repo_dir)
+
+
+def test_planted_codegraph_symlink_is_unlinked_not_followed(tmp_path):
+    from pr_agent.algo.agentic.workspace import _remove_tree
+
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    (target / "keep.txt").write_text("x")
+    link = tmp_path / ".codegraph"
+    os.symlink(target, link)
+    _remove_tree(str(link))
+    assert not os.path.lexists(link) and (target / "keep.txt").exists()
+    real = tmp_path / "real"
+    (real / "sub").mkdir(parents=True)
+    _remove_tree(str(real))
+    _remove_tree(str(real))  # already gone
+    assert not real.exists()
 
 
 async def test_agentic_run_enforces_size_limit(origin, monkeypatch):
@@ -213,7 +231,7 @@ async def test_agentic_run_enforces_size_limit(origin, monkeypatch):
     run = AgenticRun()
     assert not await run.ensure_clone(LocalProvider(origin), 30, 1)
     assert run.clone_error and run.repo_dir is None
-    run.close()
+    await run.close()
 
 
 # --- tools -------------------------------------------------------------------------------------
@@ -369,6 +387,34 @@ def test_verify_citations_drops_lines_with_missing_locations(repo):
     assert dropped == 3
 
 
+def test_verify_citations_rejects_the_line_after_a_trailing_newline(repo):
+    """src/a.py has 500 lines ending in a newline, so line 501 does not exist."""
+    (Path(repo.repo_dir) / "src" / "open.py").write_text("one\ntwo")  # no final newline: 2 lines
+    notes = "- last `src/a.py:500`\n- past `src/a.py:501`\n- open `src/open.py:2`\n- open past `src/open.py:3`"
+    kept, dropped = verify_citations(notes, repo.repo_dir)
+    assert kept.splitlines() == ["- last `src/a.py:500`", "- open `src/open.py:2`"]
+    assert dropped == 2
+
+
+def test_verify_citations_checks_extensionless_files_and_uncited_bullets(repo):
+    (Path(repo.repo_dir) / "Makefile").write_text("all:\n\techo\n")
+    notes = "\n".join([
+        "## Tests",
+        "Facts found in the build files:",
+        "- target `Makefile:1`",
+        "- invented target `Makefile:40`",
+        "- invented script `scripts/run:3`",
+        "- runs nightly at 10:30, no location",
+        "* a fact with no location at all",
+        "1. a numbered fact `src/a.py:2` at 10:30",
+        "",
+    ])
+    kept, dropped = verify_citations(notes, repo.repo_dir)
+    assert kept.splitlines() == ["## Tests", "Facts found in the build files:", "- target `Makefile:1`",
+                                 "1. a numbered fact `src/a.py:2` at 10:30"]
+    assert dropped == 4
+
+
 def test_clip_keeps_explorer_notes_on_line_boundaries(monkeypatch):
     monkeypatch.setattr("pr_agent.algo.agentic.context.get_max_tokens", lambda model, **kw: 400)
     notes = explore_module.NOTES_HEADER + "\n\n" + "\n".join(f"- fact {i} `src/a.py:{i}`" for i in range(500))
@@ -438,7 +484,7 @@ async def test_explore_producer_end_to_end(origin, explore_on):
         assert await build_agent_context(reviewer, _diff_files()) == text
         assert len(handler.calls) == 2
     finally:
-        close_agentic_run(reviewer)
+        await close_agentic_run(reviewer)
 
 
 async def test_gated_out_explore_falls_back_to_changed_files(origin, explore_on):
@@ -458,7 +504,7 @@ async def test_explore_failure_is_fail_open(origin, explore_on):
         assert await build_agent_context(reviewer, _diff_files()) == ""
         assert get_agentic_run(reviewer).notes == ""  # not retried for later commits
     finally:
-        close_agentic_run(reviewer)
+        await close_agentic_run(reviewer)
 
 
 async def test_explore_deadline_returns_empty(origin, explore_on, monkeypatch):
@@ -473,7 +519,7 @@ async def test_explore_deadline_returns_empty(origin, explore_on, monkeypatch):
         assert await build_agent_context(reviewer, _diff_files()) == ""
         assert time.monotonic() - started < 5
     finally:
-        close_agentic_run(reviewer)
+        await close_agentic_run(reviewer)
 
 
 async def test_busy_semaphore_falls_back_to_changed_files(origin, explore_on, monkeypatch):
@@ -487,13 +533,36 @@ async def test_busy_semaphore_falls_back_to_changed_files(origin, explore_on, mo
         semaphore.release()
 
 
+async def test_clone_cleanup_runs_off_the_event_loop(origin, monkeypatch):
+    """Deleting a checkout of up to clone_max_size_mb must not block the webhook's event loop."""
+    monkeypatch.setattr("pr_agent.algo.agentic.workspace.git_env", _local_git_env)
+    run = AgenticRun()
+    assert await run.ensure_clone(LocalProvider(origin), 30, 50)
+    repo_dir = run.repo_dir
+    offloaded = []
+    real_to_thread = asyncio.to_thread
+
+    async def to_thread(func, *args, **kwargs):
+        offloaded.append(func.__name__)
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr("pr_agent.algo.agentic.workspace.asyncio.to_thread", to_thread)
+    await run.close()
+    assert offloaded == ["rmtree"] and not os.path.exists(repo_dir) and run.repo_dir is None
+    await run.close()  # a second close is a no-op
+
+
 async def test_reviewer_run_closes_the_clone(monkeypatch):
     from pr_agent.commands.pr_reviewer import PRReviewer
 
     reviewer = PRReviewer.__new__(PRReviewer)
     run = get_agentic_run(reviewer)
     closed = []
-    run.close = lambda: closed.append(True)
+
+    async def close():
+        closed.append(True)
+
+    run.close = close
 
     async def boom():
         raise RuntimeError("review failed")

@@ -54,6 +54,23 @@ async def test_tool_call_with_empty_content_is_accepted(handler):
     assert sent["num_retries"] == 0  # shared request construction still applies
 
 
+@pytest.mark.parametrize("messages", (MESSAGES, MESSAGES[1:]))
+async def test_tool_turns_carry_protected_system_instructions(handler, monkeypatch, messages):
+    """The tool history replaces the built request messages, so it must still carry the host's instructions."""
+    from pr_agent.algo import instruction_context
+
+    monkeypatch.setattr(instruction_context, "get_protected_system_instructions", lambda: "HOST RULES")
+    with patch.object(litellm_handler, "acompletion", new_callable=AsyncMock) as mock_call:
+        mock_call.return_value = _tool_call_response(tool_calls=[CALL])
+        await handler.chat_completion_with_tools("gpt-4o", list(messages), TOOLS)
+
+    sent = mock_call.call_args.kwargs["messages"]
+    system = [m["content"] for m in sent if m["role"] == "system"]
+    assert len(system) == 1 and system[0].endswith("HOST RULES")
+    assert sent[-1] == {"role": "user", "content": "PR"}
+    assert MESSAGES[0] == {"role": "system", "content": "explore"}  # the caller's history is not mutated
+
+
 async def test_final_turn_without_tools_returns_text(handler):
     with patch.object(litellm_handler, "acompletion", new_callable=AsyncMock) as mock_call:
         mock_call.return_value = _tool_call_response(content="notes", finish_reason="stop")

@@ -3738,12 +3738,23 @@ class LiteLLMAIHandler(BaseAiHandler):
         """
         if self._uses_user_message_only(model) or self._custom_reasoning_model():
             raise ToolsUnsupportedError(f"{model} takes a single user message, so it cannot run tool calls")
-        system = next((m.get("content") or "" for m in messages if m.get("role") == "system"), "")
-        user = next((m.get("content") or "" for m in messages if m.get("role") == "user"), "")
+        # The tool history replaces the messages build_request_messages makes, so add the host's protected
+        # instructions to its system message here, as every other completion path does.
+        history = [
+            {**m, "content": append_protected_system_instructions(m.get("content") or "")}
+            if m.get("role") == "system" else m
+            for m in messages
+        ]
+        if not any(m.get("role") == "system" for m in history):
+            protected = append_protected_system_instructions("")
+            if protected:
+                history.insert(0, {"role": "system", "content": protected})
+        system = next((m.get("content") or "" for m in history if m.get("role") == "system"), "")
+        user = next((m.get("content") or "" for m in history if m.get("role") == "user"), "")
         return await self._chat_completion_with_retry(
             model, system, user, temperature, None,
             configured_deployment_id=self.deployment_id,
-            tool_request={"messages": messages, "tools": tools},
+            tool_request={"messages": history, "tools": tools},
         )
 
     @retry(

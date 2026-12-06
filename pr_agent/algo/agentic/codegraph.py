@@ -35,13 +35,20 @@ class IndexUnavailable(Exception):
 
 
 def remove_denied_files(repo_dir: str) -> int:
-    """Delete secret-looking files from the working tree so the index never holds them; return how many."""
+    """Delete secret-looking files and every symlink from the working tree before indexing; return how many.
+
+    codegraph follows a symlinked file and indexes its target, so a committed link under a harmless name (say
+    ``notes.py -> /run/secrets/token``) would put host content in the index. The other tools already refuse
+    symlinks, so removing them loses nothing.
+    """
     removed = 0
     for directory, dirnames, filenames in os.walk(repo_dir):
         dirnames[:] = [name for name in dirnames if name not in (".git", ".codegraph")]
-        for name in filenames:
+        links = [name for name in dirnames if os.path.islink(os.path.join(directory, name))]
+        dirnames[:] = [name for name in dirnames if name not in links]
+        for name in [*filenames, *links]:
             path = os.path.join(directory, name)
-            if is_denied(os.path.relpath(path, repo_dir)):
+            if os.path.islink(path) or is_denied(os.path.relpath(path, repo_dir)):
                 try:
                     os.unlink(path)
                     removed += 1

@@ -504,7 +504,7 @@ class PRReviewer:
         finally:
             # The outermost entry owns the agentic clone, so per-commit runs and _review_as_one
             # re-entering _run_review reuse it and it is removed exactly once.
-            close_agentic_run(self)
+            await close_agentic_run(self)
 
     async def _run_entry(self) -> None:
         if (

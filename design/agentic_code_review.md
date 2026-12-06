@@ -297,7 +297,7 @@ source (`path:line`, or `ABC-123` / page title for external sources); tool
 output is untrusted data.
 
 Post-processing, deterministic: drop any note line whose `path:line` citation
-does not exist in the clone (cheap anti-hallucination), clip to
+does not exist in the clone (cheap anti-hallucination) and any bullet with no citation, clip to
 `context_max_tokens`, wrap in the prompt block above. The explorer transcript is
 discarded; only these notes reach the review. This check proves a location
 exists, not that the claim is true; the review prompt therefore still says the
@@ -540,7 +540,8 @@ clear win.
     - It is skipped (`stats.index = "skipped:<reason>"`) when the binary is missing, when there are more than
       `index_max_files` tracked files, or when there is not enough time.
     - Its timeout is `min(index_timeout_sec, half the time left after the clone)`.
-    - Before indexing, secret-looking files are deleted from the working tree, so the index never holds them.
+    - Before indexing, secret-looking files and every symlink are deleted from the working tree, so the index never
+      holds them (codegraph follows a symlinked file and indexes its target).
   - **Tool argv:** model text is passed only after `--`, or as the value of a fixed `--file` option. Values starting
     with `-` are refused, and the clone's absolute path is stripped from the output.
   - **Seed:**
