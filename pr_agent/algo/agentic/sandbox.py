@@ -56,20 +56,39 @@ async def run_command(argv: list[str], *, cwd: str, env: dict, timeout: float, m
 
     The child leads its own process group, so a timeout also kills anything it started (codegraph's node workers).
     """
+    returncode, output, _ = await run_command_with_stderr(argv, cwd=cwd, env=env, timeout=timeout,
+                                                          max_bytes=max_bytes, stderr_max_bytes=0)
+    return returncode, output
+
+
+async def run_command_with_stderr(argv: list[str], *, cwd: str, env: dict, timeout: float, max_bytes: int,
+                                  stderr_max_bytes: int) -> tuple[int, bytes, bytes]:
+    """Like ``run_command``, and also return the first ``stderr_max_bytes`` of stderr (0 discards it)."""
     process = await asyncio.create_subprocess_exec(
-        *argv, cwd=cwd, env=env, stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, start_new_session=True,
+        *argv, cwd=cwd, env=env, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE if stderr_max_bytes else asyncio.subprocess.DEVNULL, start_new_session=True,
     )
     try:
-        output = await asyncio.wait_for(_read_capped(process, max_bytes), timeout)
+        reads = [_read_capped(process, max_bytes)]
+        if stderr_max_bytes:
+            reads.append(_drain_capped(process.stderr, stderr_max_bytes))
+        output, *errors = await asyncio.wait_for(asyncio.gather(*reads), timeout)
         returncode = await asyncio.wait_for(process.wait(), timeout)
-        return returncode, output
+        return returncode, output, errors[0] if errors else b""
     except TimeoutError as e:
         raise CommandFailed(f"{os.path.basename(argv[0])} timed out after {timeout:.0f}s") from e
     finally:
         _kill_group(process)
         if process.returncode is None:
             await process.wait()
+
+
+async def _drain_capped(stream, max_bytes: int) -> bytes:
+    """Read ``stream`` to EOF so the child never blocks on a full pipe; keep the first ``max_bytes``."""
+    kept = bytearray()
+    while chunk := await stream.read(65536):
+        kept += chunk[:max_bytes - len(kept)]
+    return bytes(kept)
 
 
 def _kill_group(process) -> None:

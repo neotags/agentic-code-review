@@ -282,10 +282,10 @@ async def test_code_search_argv_keeps_model_text_out_of_flag_positions(repo, mon
         event = {"type": "match", "data": {"path": {"text": "./src/a.py"}, "line_number": 3,
                                            "lines": {"text": "line 3\n"}}}
         hidden = {"type": "match", "data": {"path": {"text": ".env"}, "line_number": 1, "lines": {"text": "S\n"}}}
-        return 0, (json.dumps(event) + "\n" + json.dumps(hidden) + "\n").encode()
+        return 0, (json.dumps(event) + "\n" + json.dumps(hidden) + "\n").encode(), b""
 
     monkeypatch.setattr(tools.shutil, "which", lambda name: "/usr/bin/rg")
-    monkeypatch.setattr(tools, "run_command", fake_run)
+    monkeypatch.setattr(tools, "run_command_with_stderr", fake_run)
     result = await tools.code_search(repo, {"pattern": "--pre=/bin/sh", "globs": ["--pre=x"]})
     argv = captured["argv"]
     assert argv[argv.index("-e") + 1] == "--pre=/bin/sh"
@@ -315,6 +315,48 @@ async def test_code_search_sees_hidden_and_ignored_files_but_not_secrets(repo):
     found = await tools.code_search(repo, {"pattern": "deploy_marker"})
     assert ".github/workflows/ci.yml:1:" in found and "src/b.py:1:" in found
     assert "SECRET" not in found and ".git/" not in found
+
+
+@pytest.mark.skipif(not HAS_RG, reason="ripgrep is not installed")
+async def test_code_search_returns_the_regex_error_to_the_model(repo):
+    with pytest.raises(ToolError) as excinfo:
+        await tools.code_search(repo, {"pattern": "line (?=7)"})
+    message = str(excinfo.value)
+    assert "regex parse error" in message and "look-around" in message and "(?=7)" in message
+    assert "PCRE2" not in message  # rg's hint names a flag the model cannot pass
+
+
+def _rg_match(path: str, number: int) -> str:
+    return json.dumps({"type": "match", "data": {"path": {"text": path}, "line_number": number,
+                                                 "lines": {"text": f"line {number}\n"}}})
+
+
+async def test_code_search_keeps_matches_when_rg_also_reports_an_error(repo, monkeypatch):
+    async def fake_run(argv, **kwargs):
+        error = b"rg: ./src/locked.py: Permission denied (os error 13)\n"
+        return 2, (_rg_match("./src/a.py", 3) + "\n").encode(), error
+
+    monkeypatch.setattr(tools.shutil, "which", lambda name: "/usr/bin/rg")
+    monkeypatch.setattr(tools, "run_command_with_stderr", fake_run)
+    assert await tools.code_search(repo, {"pattern": "line"}) == "src/a.py:3: line 3"
+
+
+async def test_code_search_fails_on_an_rg_error_without_matches(repo, monkeypatch):
+    async def fake_run(argv, **kwargs):
+        return 2, b"", b"rg: ./src: Permission denied (os error 13)\n"
+
+    monkeypatch.setattr(tools.shutil, "which", lambda name: "/usr/bin/rg")
+    monkeypatch.setattr(tools, "run_command_with_stderr", fake_run)
+    with pytest.raises(ToolError, match="^search failed$"):
+        await tools.code_search(repo, {"pattern": "line"})
+
+
+async def test_run_command_with_stderr_caps_stderr_without_blocking(tmp_path):
+    script = "import sys; sys.stderr.write('e' * 300000); sys.stderr.flush(); print('done')"
+    code, out, err = await sandbox.run_command_with_stderr(
+        ["python3", "-c", script], cwd=str(tmp_path), env=sandbox.child_env(str(tmp_path)), timeout=10,
+        max_bytes=1000, stderr_max_bytes=100)
+    assert (code, out.strip(), err) == (0, b"done", b"e" * 100)
 
 
 async def test_registry_reports_unknown_tools_and_bad_json(repo):

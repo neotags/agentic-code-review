@@ -12,7 +12,7 @@ import os
 import shutil
 from dataclasses import dataclass, field
 
-from pr_agent.algo.agentic.sandbox import CommandFailed, child_env, git_env, run_command
+from pr_agent.algo.agentic.sandbox import CommandFailed, child_env, git_env, run_command, run_command_with_stderr
 from pr_agent.algo.token_budget import clip_tokens
 from pr_agent.log import get_logger
 
@@ -25,6 +25,7 @@ MAX_QUERY_CHARS = 300
 MAX_SYMBOL_CHARS = 200
 CODEGRAPH_EXPLORE_MAX_FILES = 4
 TOOL_TIMEOUT_SEC = 20
+RG_STDERR_MAX_BYTES = 2048
 _DENIED_DIRS = {".git", ".codegraph"}
 _DENIED_NAMES = (".env", ".env.*", "*.pem", "*.key", "id_rsa*", "id_ed25519*", ".secrets.toml", "*.p12", "*.pfx")
 
@@ -105,13 +106,29 @@ async def code_search(ctx: ToolContext, args: dict) -> str:
         argv += ["--glob", _validated_text(glob, "glob", MAX_GLOB_CHARS)]
     argv += ["--", "."]
     try:
-        returncode, output = await run_command(
+        returncode, output, errors = await run_command_with_stderr(
             argv, cwd=ctx.repo_dir, env=child_env(ctx.home), timeout=TOOL_TIMEOUT_SEC,
-            max_bytes=ctx.output_max_tokens * 16)
+            max_bytes=ctx.output_max_tokens * 16, stderr_max_bytes=RG_STDERR_MAX_BYTES)
     except CommandFailed as e:
         raise ToolError(str(e)) from e
-    if returncode not in (0, 1):  # 1 = no match
-        raise ToolError("search failed; check the pattern syntax (Rust regex)")
+    lines = _search_lines(output)
+    if returncode not in (0, 1):  # 1 = no match; 2 = an error, which may come with matches (an unreadable file)
+        message = errors.decode("utf-8", "replace").strip()
+        if "regex parse error" in message:
+            # rg quotes the pattern and points at the fault; its PCRE2 hint does not apply, the flag is not ours.
+            detail = message.split("\nConsider enabling PCRE2")[0].strip()
+            raise ToolError(f"invalid pattern (Rust regex: no look-around or backreferences):\n{detail}")
+        get_logger().warning("agentic_review: rg exited with an error",
+                             artifact={"returncode": returncode, "stderr": message.splitlines()[0][:200] if message
+                                       else ""})
+        if not lines:
+            raise ToolError("search failed")
+    if not lines:
+        return "No matches."
+    return "\n".join(lines)
+
+
+def _search_lines(output: bytes) -> list[str]:
     lines = []
     for raw in output.splitlines():
         try:
@@ -127,9 +144,7 @@ async def code_search(ctx: ToolContext, args: dict) -> str:
         text = ((data.get("lines") or {}).get("text") or "").rstrip("\n")
         separator = ":" if event["type"] == "match" else "-"
         lines.append(f"{path}{separator}{data.get('line_number')}{separator} {text}")
-    if not lines:
-        return "No matches."
-    return "\n".join(lines)
+    return lines
 
 
 async def read_file(ctx: ToolContext, args: dict) -> str:
