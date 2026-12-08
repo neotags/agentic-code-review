@@ -52,6 +52,11 @@ FORBIDDEN_ARGS = [
     # local cache
     "--config.enable_local_cache=true",
     "--config.local_cache_path=/etc",
+    # agentic_review: a comment must not enable extra model spend or change the context producer
+    "--agentic_review.enabled=true",
+    "--agentic_review.allow_repo_enable=true",
+    "--agentic_review.producer=explore",
+    "--agentic_review.context_max_tokens=1000000",
     # misc
     "--config.shared_secret=xxx",
     "--config.app_name=evil",

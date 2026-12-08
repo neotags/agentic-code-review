@@ -43,6 +43,13 @@ _REPO_OVERRIDABLE_SUFFIX_SECTIONS = frozenset({"language_extension_map_org"})
 # Protect generic provider connection locations and credentials in every section,
 # using the exceptions above only for documented repository preferences.
 REPO_HOST_ONLY_KEYS_BY_SECTION = {
+    # agentic_review.enabled is host-only unless the host sets allow_repo_enable (see is_repo_host_only_key).
+    "agentic_review": frozenset({
+        "allow_repo_enable", "producer", "context_max_tokens", "model", "tool_calling", "tool_output_max_tokens",
+        "clone_timeout_sec", "clone_max_size_mb", "index_timeout_sec", "index_max_files", "max_concurrent_runs",
+        "tools_enabled", "max_iterations_cap",
+        "max_total_tokens_cap", "max_wall_clock_sec_cap", "allow_fork_prs", "allowed_author_associations",
+    }),
     "aws": frozenset({"aws_access_key_id", "aws_region_name"}),
     # Keep api_base, api_type and api_version host-controlled, matching the comment-argument filter.
     "azure_ad": frozenset({"api_base"}),
@@ -168,6 +175,11 @@ def is_repo_host_only_key(section: str, key: str) -> bool:
         return True
     if key in REPO_HOST_ONLY_KEYS_BY_SECTION.get(section, frozenset()):
         return True
+    if section == "agentic_review" and key == "enabled":
+        # Only the host's allow_repo_enable, which a repo cannot set, lets a repo turn the feature on.
+        from pr_agent.algo.setting_utils import _as_bool_setting
+        from pr_agent.config_loader import get_settings
+        return not _as_bool_setting(get_settings().get("agentic_review.allow_repo_enable", False))
     return (
         section not in _REPO_OVERRIDABLE_SUFFIX_SECTIONS
         and key not in _REPO_OVERRIDABLE_SUFFIX_KEYS_BY_SECTION.get(section, frozenset())
@@ -203,6 +215,14 @@ def should_skip_config_key(section: str, key: str, skip_keys=()) -> bool:
 # repository path to the model provider. litellm.turn_off_message_logging sets a LiteLLM process
 # global, so one comment would silence callbacks for every later request on the server.
 CLI_HOST_ONLY_KEYS_BY_SECTION = {
+    # A comment must not turn on extra model spend or change what context the review reads.
+    "agentic_review": frozenset({
+        "enabled", "max_iterations", "max_total_tokens", "max_wall_clock_sec",
+        "allow_repo_enable", "producer", "context_max_tokens", "model", "tool_calling", "tool_output_max_tokens",
+        "clone_timeout_sec", "clone_max_size_mb", "index_timeout_sec", "index_max_files", "max_concurrent_runs",
+        "tools_enabled", "max_iterations_cap",
+        "max_total_tokens_cap", "max_wall_clock_sec_cap", "allow_fork_prs", "allowed_author_associations",
+    }),
     "config": frozenset({
         "add_user_to_requests",
         "branch_issue_regex",
@@ -265,6 +285,13 @@ CLI_HOST_ONLY_KEYS_BY_SECTION = {
 # enable_large_pr_chunking, per_commit_review, max_commits_per_review, enable_large_pr_handling,
 # async_ai_calls) are restricted so a nested file cannot multiply AI calls independently of the host-trusted defaults.
 PER_DIRECTORY_HOST_ONLY_KEYS_BY_SECTION = {
+    "agentic_review": frozenset({
+        "enabled", "max_iterations", "max_total_tokens", "max_wall_clock_sec",
+        "allow_repo_enable", "producer", "context_max_tokens", "model", "tool_calling", "tool_output_max_tokens",
+        "clone_timeout_sec", "clone_max_size_mb", "index_timeout_sec", "index_max_files", "max_concurrent_runs",
+        "tools_enabled", "max_iterations_cap",
+        "max_total_tokens_cap", "max_wall_clock_sec_cap", "allow_fork_prs", "allowed_author_associations",
+    }),
     "pr_reviewer": frozenset({
         "enable_large_pr_chunking", "max_number_of_calls", "per_commit_review", "max_commits_per_review",
         "inline_key_issues", "enable_review_labels_security",

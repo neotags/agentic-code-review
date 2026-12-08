@@ -78,6 +78,7 @@ NOTES_AFTER_KEY = {
 # and the unit tests fail if a section is added without a map entry or if a
 # mapped file or anchor stops existing.
 SECTION_DOCS = {
+    "agentic_review": ("Agentic review context", "../core-abilities/agentic_review.md"),
     "config": (
         "Configuration options",
         "../usage-guide/configuration_options.md#global-configuration-file",

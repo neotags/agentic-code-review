@@ -7,7 +7,7 @@ from unittest.mock import patch
 import pytest
 
 from pr_agent.git_providers.bitbucket_server_provider import BitbucketServerProvider
-from pr_agent.git_providers.git_provider import GitProvider, redact_credentials
+from pr_agent.git_providers.git_provider import GitProvider, git_credential_env, redact_credentials
 
 
 @pytest.mark.parametrize("url, expected", [
@@ -286,3 +286,22 @@ class TestCloneUrlValidationLogs:
 
         assert logged, "nothing was logged, so the assertion below would be vacuous"
         assert "GTSECRET" not in logged
+
+
+class TestGitCredentialEnv:
+    """git_credential_env is shared by every clone path, so pin its contract directly."""
+
+    def test_moves_token_from_url_to_extra_header_without_touching_base_env(self):
+        base_env = {"PATH": "/usr/bin", "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.sslCAInfo"}
+        clean_url, env = git_credential_env("https://x-access-token:TOKEN123@github.com/o/r.git", base_env)
+
+        assert clean_url == "https://github.com/o/r.git"
+        assert env["GIT_CONFIG_COUNT"] == "2"
+        assert env["GIT_CONFIG_KEY_1"] == "http.extraHeader"
+        assert env["GIT_CONFIG_VALUE_1"].startswith("Authorization: ")
+        assert env["GIT_CONFIG_KEY_0"] == "http.sslCAInfo"
+        assert base_env == {"PATH": "/usr/bin", "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.sslCAInfo"}
+
+    def test_url_without_credentials_is_returned_unchanged(self):
+        base_env = {"PATH": "/usr/bin"}
+        assert git_credential_env("https://github.com/o/r.git", base_env) == ("https://github.com/o/r.git", base_env)

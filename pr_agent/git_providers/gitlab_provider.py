@@ -3632,6 +3632,39 @@ class GitLabProvider(GitProvider):
 
 
     #Clone related
+    def supports_agentic_clone(self) -> bool:
+        return True
+
+    def _agentic_pr_head_ref(self) -> str | None:
+        iid = getattr(self.mr, "iid", None)
+        return f"refs/merge-requests/{iid}/head" if isinstance(iid, int) else None
+
+    def get_agentic_author_trust(self) -> tuple[str | None, bool | None]:
+        """Map the MR author's project access level onto GitHub's author-association names."""
+        try:
+            source, target = getattr(self.mr, "source_project_id", None), getattr(self.mr, "target_project_id", None)
+            is_fork = None if source is None or target is None else str(source) != str(target)
+            author_id = (getattr(self.mr, "author", None) or {}).get("id")
+            if author_id is None:
+                return None, is_fork
+            try:
+                member = self.gl.projects.get(self.id_project, lazy=True).members_all.get(author_id)
+            except GitlabGetError as e:
+                if getattr(e, "response_code", None) == 404:
+                    return "NONE", is_fork
+                raise
+            level = getattr(member, "access_level", None)
+            if not isinstance(level, int):
+                return None, is_fork
+            if level >= 50:
+                return "OWNER", is_fork
+            if level >= 30:  # Developer and Maintainer
+                return "MEMBER", is_fork
+            return "CONTRIBUTOR", is_fork
+        except Exception as e:
+            get_logger().warning(f"Could not read MR author trust: {e}")
+            return None, None
+
     def _prepare_clone_url_with_token(self, repo_url_to_clone: str) -> str | None:
         if "gitlab." not in repo_url_to_clone:
             get_logger().error(f"Repo URL: {redact_credentials(repo_url_to_clone)} is not a valid gitlab URL.")

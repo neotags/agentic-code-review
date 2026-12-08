@@ -384,6 +384,27 @@ def _is_line_number(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def git_credential_env(repo_url: str, base_env: dict) -> tuple[str, dict]:
+    """Return ``repo_url`` without userinfo and ``base_env`` carrying its token as a git http.extraHeader.
+
+    Keep the credential out of every git argv: remove URL userinfo and resend the token as an
+    http.extraHeader through the GIT_CONFIG_* environment. Git applies that config to the subprocesses it
+    spawns (including git-remote-http) without putting the credential on any command line. ``base_env`` is
+    not modified.
+    """
+    clean_repo_url = _URL_USERINFO_RE.sub(lambda match: match.group("scheme"), repo_url)
+    authorization_header = _clone_authorization_header(repo_url)
+    if clean_repo_url == repo_url or authorization_header is None:
+        return clean_repo_url, base_env
+    inherited_count = int(base_env.get("GIT_CONFIG_COUNT", "0"))
+    return clean_repo_url, {
+        **base_env,
+        f"GIT_CONFIG_KEY_{inherited_count}": "http.extraHeader",
+        f"GIT_CONFIG_VALUE_{inherited_count}": authorization_header,
+        "GIT_CONFIG_COUNT": str(inherited_count + 1),
+    }
+
+
 class GitProvider(ABC):
     # Keep manual-command reuse opt-in because providers can retain PR revision state.
     reuse_for_manual_command = False
@@ -580,20 +601,7 @@ class GitProvider(ABC):
             )
             ssl_env = os.environ.copy()
 
-        # Keep the credential out of every git argv: remove URL userinfo and resend the
-        # token as an http.extraHeader through the GIT_CONFIG_* environment. Git applies
-        # that config to the subprocesses it spawns (including git-remote-http) without
-        # putting the credential on any command line.
-        clean_repo_url = _URL_USERINFO_RE.sub(lambda match: match.group("scheme"), repo_url)
-        authorization_header = _clone_authorization_header(repo_url)
-        if clean_repo_url != repo_url and authorization_header is not None:
-            inherited_count = int(ssl_env.get("GIT_CONFIG_COUNT", "0"))
-            ssl_env = {
-                **ssl_env,
-                f"GIT_CONFIG_KEY_{inherited_count}": "http.extraHeader",
-                f"GIT_CONFIG_VALUE_{inherited_count}": authorization_header,
-                "GIT_CONFIG_COUNT": str(inherited_count + 1),
-            }
+        clean_repo_url, ssl_env = git_credential_env(repo_url, ssl_env)
 
         subprocess.run([
             "git", "clone",
@@ -602,6 +610,57 @@ class GitProvider(ABC):
             clean_repo_url, dest_folder
         ], env=ssl_env, check=True,  # check=True will raise an exception if the command fails
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=operation_timeout_in_seconds)
+
+    # --- Agentic review clone (design/agentic_code_review.md, phase 1) ---------------------------------
+    # An explicit opt-in instead of is_supported("..."): GitHub's is_supported answers True for nearly every
+    # capability, which would give a false positive here.
+    def supports_agentic_clone(self) -> bool:
+        return False
+
+    def _agentic_pr_head_ref(self) -> str | None:
+        """The base repository's ref that holds the PR head (fetched when the SHA itself is refused)."""
+        return None
+
+    def get_agentic_author_trust(self) -> tuple[str | None, bool | None]:
+        """Return ``(author_association, is_fork)``; ``None`` means unknown, which callers treat as untrusted."""
+        return None, None
+
+    def clone_pr_head(self, dest_folder: str, base_env: dict, timeout_sec: float) -> str:
+        """Check the PR head out in ``dest_folder`` (detached); return its SHA. Blocking; raises on failure.
+
+        ``base_env`` must already be a scrubbed, hardened git environment; the token is added to it only as an
+        http.extraHeader (see git_credential_env), so it never reaches argv or ``.git/config``. The clone is of the
+        base repository plus the hosted PR ref, so fork PRs need no fork URL or credential.
+        """
+        head_sha = self.get_pr_head_sha()
+        if not isinstance(head_sha, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head_sha):
+            raise ValueError("PR head SHA is not available")
+        clone_url = self._prepare_clone_url_with_token(self.get_git_repo_url(self.get_pr_url()))
+        if not clone_url:
+            raise ValueError("Unable to obtain url to clone")
+        clean_url, env = git_credential_env(clone_url, base_env)
+        deadline = time.monotonic() + timeout_sec
+
+        def git(*args, check=True):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(["git", *args[:1]], timeout_sec)
+            return subprocess.run(
+                ["git", *args], cwd=dest_folder if args[0] != "clone" else None, env=env, check=check,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=remaining,
+            )
+
+        git("clone", "--filter=blob:none", "--depth", "1", "--no-checkout", "--no-tags", "--", clean_url, dest_folder)
+        if git("fetch", "--depth", "1", "--no-tags", "origin", head_sha, check=False).returncode != 0:
+            ref = self._agentic_pr_head_ref()
+            if not ref:
+                raise RuntimeError("PR head SHA fetch refused and no PR ref fallback exists")
+            git("fetch", "--depth", "1", "--no-tags", "origin", ref)
+            fetched = git("rev-parse", "FETCH_HEAD").stdout.decode().strip()
+            if fetched != head_sha:
+                raise RuntimeError("PR ref moved past the reviewed head SHA")
+        git("checkout", "--quiet", "--detach", "FETCH_HEAD")
+        return head_sha
 
     CLONE_TIMEOUT_SEC = 20
     # Clone a given url to a destination folder. If successful, returns an object that wraps the destination folder,

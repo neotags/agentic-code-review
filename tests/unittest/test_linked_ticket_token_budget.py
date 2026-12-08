@@ -84,6 +84,7 @@ def test_related_ticket_prompts_preserve_parent_association(prompt_name):
         "description": "",
         "diff": "",
         "date": "",
+        "agent_context": "",
         "previous_findings": [],
         "duplicate_prompt_examples": "",
         "num_max_findings": 3,

@@ -3371,6 +3371,27 @@ class GithubProvider(GitProvider):
         return code_suggestions_copy
 
     #Clone related
+    def supports_agentic_clone(self) -> bool:
+        return True
+
+    def _agentic_pr_head_ref(self) -> str | None:
+        return f"refs/pull/{self.pr_num}/head" if isinstance(self.pr_num, int) else None
+
+    def get_agentic_author_trust(self) -> tuple[str | None, bool | None]:
+        try:
+            raw = getattr(self.pr, "_rawData", None) or {}
+            association = raw.get("author_association")
+            head_repo = getattr(getattr(self.pr, "head", None), "repo", None)
+            base_repo = getattr(getattr(self.pr, "base", None), "repo", None)
+            head_name = getattr(head_repo, "full_name", None)
+            base_name = getattr(base_repo, "full_name", None)
+            # A deleted head fork has no repo object; count it as a fork.
+            is_fork = None if base_name is None else head_name != base_name
+            return (association if isinstance(association, str) else None), is_fork
+        except Exception as e:
+            get_logger().warning(f"Could not read PR author trust: {e}")
+            return None, None
+
     def _prepare_clone_url_with_token(self, repo_url_to_clone: str) -> str | None:
         scheme = "https://"
 
