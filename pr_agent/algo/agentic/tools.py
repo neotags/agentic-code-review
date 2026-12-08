@@ -112,12 +112,14 @@ async def code_search(ctx: ToolContext, args: dict) -> str:
     except CommandFailed as e:
         raise ToolError(str(e)) from e
     lines = _search_lines(output)
-    if returncode not in (0, 1):  # 1 = no match; 2 = an error, which may come with matches (an unreadable file)
+    # 0 = matches, 1 = none; a negative code is the kill at the output cap, so the matches are only cut short.
+    if returncode > 1:
+        rejection = _rg_rejection(errors)
+        if rejection and not lines:
+            raise ToolError(f"rg rejected the arguments (Rust regex: no look-around, no backreferences, no \\n; "
+                            f"globs are gitignore-style):\n{rejection}")
+        # Matches plus an error (an unreadable file), or an error that is not about the arguments.
         message = errors.decode("utf-8", "replace").strip()
-        if "regex parse error" in message:
-            # rg quotes the pattern and points at the fault; its PCRE2 hint does not apply, the flag is not ours.
-            detail = message.split("\nConsider enabling PCRE2")[0].strip()
-            raise ToolError(f"invalid pattern (Rust regex: no look-around or backreferences):\n{detail}")
         get_logger().warning("agentic_review: rg exited with an error",
                              artifact={"returncode": returncode, "stderr": message.splitlines()[0][:200] if message
                                        else ""})
@@ -126,6 +128,21 @@ async def code_search(ctx: ToolContext, args: dict) -> str:
     if not lines:
         return "No matches."
     return "\n".join(lines)
+
+
+def _rg_rejection(stderr: bytes) -> str:
+    """rg's complaint about the pattern or a glob, without its hints about flags the model cannot pass; '' if none.
+
+    A file-level error (``rg: ./path: ... (os error N)``) is not about the arguments, so it gives ''.
+    """
+    kept = []
+    for line in stderr.decode("utf-8", "replace").splitlines():
+        if line.startswith("Consider enabling"):  # --pcre2 / --multiline hints, and what follows them
+            break
+        if line.startswith("rg: ./") or "(os error" in line:
+            return ""
+        kept.append(line)
+    return "\n".join(kept).strip()
 
 
 def _search_lines(output: bytes) -> list[str]:

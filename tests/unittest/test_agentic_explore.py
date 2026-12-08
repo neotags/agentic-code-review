@@ -326,6 +326,32 @@ async def test_code_search_returns_the_regex_error_to_the_model(repo):
     assert "PCRE2" not in message  # rg's hint names a flag the model cannot pass
 
 
+@pytest.mark.skipif(not HAS_RG, reason="ripgrep is not installed")
+@pytest.mark.parametrize(("args", "expected"), [
+    ({"pattern": r"def foo\(\n"}, 'the literal "\\n" is not allowed in a regex'),
+    ({"pattern": "x{99999999}"}, "compiled regex exceeds size limit"),
+    ({"pattern": "line", "globs": ["src/["]}, "error parsing glob 'src/['"),
+])
+async def test_code_search_returns_every_argument_rejection_to_the_model(repo, args, expected):
+    with pytest.raises(ToolError) as excinfo:
+        await tools.code_search(repo, args)
+    message = str(excinfo.value)
+    assert expected in message
+    assert "Consider enabling" not in message and "--multiline" not in message
+
+
+async def test_code_search_output_cap_kill_returns_matches_without_an_error_log(repo, monkeypatch):
+    async def fake_run(argv, **kwargs):
+        return -9, (_rg_match("./src/a.py", 3) + "\n" + '{"type": "mat').encode(), b""
+
+    warnings = []
+    monkeypatch.setattr(tools.shutil, "which", lambda name: "/usr/bin/rg")
+    monkeypatch.setattr(tools, "run_command_with_stderr", fake_run)
+    monkeypatch.setattr(tools, "get_logger", lambda: SimpleNamespace(warning=lambda *a, **k: warnings.append(a)))
+    assert await tools.code_search(repo, {"pattern": "line"}) == "src/a.py:3: line 3"
+    assert warnings == []
+
+
 def _rg_match(path: str, number: int) -> str:
     return json.dumps({"type": "match", "data": {"path": {"text": path}, "line_number": number,
                                                  "lines": {"text": f"line {number}\n"}}})
