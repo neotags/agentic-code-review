@@ -332,6 +332,7 @@ async def test_code_search_returns_the_regex_error_to_the_model(repo):
     ({"pattern": "x{99999999}"}, "compiled regex exceeds size limit"),
     ({"pattern": "line", "globs": ["src/["]}, "error parsing glob 'src/['"),
     ({"pattern": "(os error"}, "unclosed group"),  # the quoted pattern is not a file error
+    ({"pattern": "(\rrg: ./x"}, "unclosed group"),  # rg breaks lines on \n only
 ])
 async def test_code_search_returns_every_argument_rejection_to_the_model(repo, args, expected):
     with pytest.raises(ToolError) as excinfo:

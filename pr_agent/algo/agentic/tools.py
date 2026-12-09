@@ -140,7 +140,8 @@ def _rg_rejection(stderr: bytes) -> str:
     path can push the suffix past the stderr cap.
     """
     kept = []
-    for line in stderr.decode("utf-8", "replace").splitlines():
+    # Split on "\n" only, as rg does: splitlines() would also break an echoed pattern at "\r" or "\u2028".
+    for line in stderr.decode("utf-8", "replace").split("\n"):
         if line.startswith("Consider enabling"):  # --pcre2 / --multiline hints, and what follows them
             break
         if line.startswith(("rg: ./", "rg: .:")):  # rg names the path first; its argument errors never start so
