@@ -398,6 +398,16 @@ async def test_code_search_fails_on_an_rg_error_without_matches(repo, monkeypatc
         await tools.code_search(repo, {"pattern": "line"})
 
 
+async def test_code_search_long_path_file_error_is_not_an_argument_rejection(repo, monkeypatch):
+    async def fake_run(argv, **kwargs):
+        return 2, b"", f"rg: ./{'d/' * 400}x.py: Permission denied (os error 13)\n".encode()[:2048]
+
+    monkeypatch.setattr(tools.shutil, "which", lambda name: "/usr/bin/rg")
+    monkeypatch.setattr(tools, "run_command_with_stderr", fake_run)
+    with pytest.raises(ToolError, match="^search failed$"):
+        await tools.code_search(repo, {"pattern": "line"})
+
+
 async def test_run_command_with_stderr_caps_stderr_without_blocking(tmp_path):
     script = "import sys; sys.stderr.write('e' * 300000); sys.stderr.flush(); print('done')"
     code, out, err = await sandbox.run_command_with_stderr(
