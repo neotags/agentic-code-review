@@ -331,6 +331,7 @@ async def test_code_search_returns_the_regex_error_to_the_model(repo):
     ({"pattern": r"def foo\(\n"}, 'the literal "\\n" is not allowed in a regex'),
     ({"pattern": "x{99999999}"}, "compiled regex exceeds size limit"),
     ({"pattern": "line", "globs": ["src/["]}, "error parsing glob 'src/['"),
+    ({"pattern": "(os error"}, "unclosed group"),  # the quoted pattern is not a file error
 ])
 async def test_code_search_returns_every_argument_rejection_to_the_model(repo, args, expected):
     with pytest.raises(ToolError) as excinfo:
@@ -342,7 +343,8 @@ async def test_code_search_returns_every_argument_rejection_to_the_model(repo, a
 
 async def test_code_search_output_cap_kill_returns_matches_without_an_error_log(repo, monkeypatch):
     async def fake_run(argv, **kwargs):
-        return -9, (_rg_match("./src/a.py", 3) + "\n" + '{"type": "mat').encode(), b""
+        match = (_rg_match("./src/a.py", 3) + "\n").encode()
+        return -9, match + b" " * (kwargs["max_bytes"] - len(match)), b""  # killed at the cap
 
     warnings = []
     monkeypatch.setattr(tools.shutil, "which", lambda name: "/usr/bin/rg")
@@ -350,6 +352,25 @@ async def test_code_search_output_cap_kill_returns_matches_without_an_error_log(
     monkeypatch.setattr(tools, "get_logger", lambda: SimpleNamespace(warning=lambda *a, **k: warnings.append(a)))
     assert await tools.code_search(repo, {"pattern": "line"}) == "src/a.py:3: line 3"
     assert warnings == []
+
+
+async def test_code_search_rg_killed_before_the_cap_is_an_error(repo, monkeypatch):
+    async def fake_run(argv, **kwargs):
+        return -9, (_rg_match("./src/a.py", 3) + "\n").encode(), b""  # far below the output cap
+
+    warnings = []
+    monkeypatch.setattr(tools.shutil, "which", lambda name: "/usr/bin/rg")
+    monkeypatch.setattr(tools, "run_command_with_stderr", fake_run)
+    monkeypatch.setattr(tools, "get_logger", lambda: SimpleNamespace(warning=lambda *a, **k: warnings.append(a)))
+    assert await tools.code_search(repo, {"pattern": "line"}) == "src/a.py:3: line 3"
+    assert len(warnings) == 1
+    monkeypatch.setattr(tools, "run_command_with_stderr", lambda argv, **kwargs: _async((-9, b"", b"")))
+    with pytest.raises(ToolError, match="^search failed$"):
+        await tools.code_search(repo, {"pattern": "line"})
+
+
+async def _async(value):
+    return value
 
 
 def _rg_match(path: str, number: int) -> str:

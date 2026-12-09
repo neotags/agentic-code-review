@@ -9,6 +9,7 @@ tools only when the clone's index was built (``codegraph.build_index``).
 import fnmatch
 import json
 import os
+import re
 import shutil
 from dataclasses import dataclass, field
 
@@ -26,6 +27,7 @@ MAX_SYMBOL_CHARS = 200
 CODEGRAPH_EXPLORE_MAX_FILES = 4
 TOOL_TIMEOUT_SEC = 20
 RG_STDERR_MAX_BYTES = 2048
+_RG_FILE_ERROR = re.compile(r"rg: \.[/:].{0,500}\(os error \d{1,5}\)$")
 _DENIED_DIRS = {".git", ".codegraph"}
 _DENIED_NAMES = (".env", ".env.*", "*.pem", "*.key", "id_rsa*", "id_ed25519*", ".secrets.toml", "*.p12", "*.pfx")
 
@@ -112,8 +114,10 @@ async def code_search(ctx: ToolContext, args: dict) -> str:
     except CommandFailed as e:
         raise ToolError(str(e)) from e
     lines = _search_lines(output)
-    # 0 = matches, 1 = none; a negative code is the kill at the output cap, so the matches are only cut short.
-    if returncode > 1:
+    max_bytes = ctx.output_max_tokens * 16
+    # 0 = matches, 1 = none. A signal with stdout full is the kill at the output cap: the matches are only cut short.
+    capped = returncode < 0 and len(output) >= max_bytes
+    if returncode > 1 or (returncode < 0 and not capped):
         rejection = _rg_rejection(errors)
         if rejection and not lines:
             raise ToolError(f"rg rejected the arguments (Rust regex: no look-around, no backreferences, no \\n; "
@@ -133,13 +137,14 @@ async def code_search(ctx: ToolContext, args: dict) -> str:
 def _rg_rejection(stderr: bytes) -> str:
     """rg's complaint about the pattern or a glob, without its hints about flags the model cannot pass; '' if none.
 
-    A file-level error (``rg: ./path: ... (os error N)``) is not about the arguments, so it gives ''.
+    A file-level error (``rg: ./path: ... (os error N)``) is not about the arguments, so it gives ''. Only rg's own
+    line counts: a rejected pattern echoed on an indented line may contain the same text.
     """
     kept = []
     for line in stderr.decode("utf-8", "replace").splitlines():
         if line.startswith("Consider enabling"):  # --pcre2 / --multiline hints, and what follows them
             break
-        if line.startswith("rg: ./") or "(os error" in line:
+        if _RG_FILE_ERROR.match(line):
             return ""
         kept.append(line)
     return "\n".join(kept).strip()
