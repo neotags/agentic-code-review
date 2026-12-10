@@ -6,6 +6,7 @@ import litellm
 import pytest
 from dynaconf import Dynaconf
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import StatusCode
 
 from pr_agent.algo.agentic import loop
 from pr_agent.config_security import is_repo_host_only_key
@@ -219,6 +220,8 @@ async def test_failing_spans_export_no_exception_text(traced):
     spans = traced.get_finished_spans()
     assert {span.name for span in spans} == {"pr_agent review", "agentic_review.explore"}
     for span in spans:
+        assert span.status.status_code is StatusCode.ERROR
+        assert span.attributes["error.type"] == "RuntimeError"
         assert span.status.description is None
         assert span.events == ()
         assert secret not in repr(span.attributes)

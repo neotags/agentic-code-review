@@ -233,7 +233,11 @@ def command_trace(command: str, pr_url: str, git_provider: str = ""):
         yield None
         return
     with span_cm as span:
-        yield span
+        try:
+            yield span
+        except BaseException as e:
+            mark_span_failed(span, type(e).__name__)
+            raise
 
 
 @contextlib.contextmanager
@@ -250,7 +254,12 @@ def trace_span(name: str, observation_type: str = "span", attributes: dict | Non
         name, attributes={"langfuse.observation.type": observation_type, **(attributes or {})},
         record_exception=False, set_status_on_exception=False,
     ) as span:
-        yield span
+        try:
+            yield span
+        except BaseException as e:
+            # The SDK's own status would carry the exception message; record only the type.
+            mark_span_failed(span, type(e).__name__)
+            raise
 
 
 def litellm_trace_metadata() -> dict:
