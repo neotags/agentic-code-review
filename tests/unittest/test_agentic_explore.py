@@ -476,8 +476,14 @@ async def test_loop_exhaustion_forces_one_tool_less_final_call(repo, max_iterati
     result = await explore(handler, "m", "s", "u", ToolRegistry.build(repo, ["read_file"]), budget,
                            final_turn_reserve_sec=0)
     assert result.notes == "final notes"
-    assert handler.calls[-1]["tools"] is None
-    assert handler.calls[-1]["messages"][-1]["content"] == BUDGET_REACHED_MESSAGE
+    final = handler.calls[-1]
+    assert final["tools"] is None
+    assert final["messages"][-1]["content"] == BUDGET_REACHED_MESSAGE
+    # Without tools in the request, Bedrock (and litellm in front of it) rejects tool calls in the history, so the
+    # final turn carries them as plain text.
+    assert all(m["role"] != "tool" and "tool_calls" not in m for m in final["messages"])
+    flattened = "\n".join(m["content"] or "" for m in final["messages"])
+    assert 'read_file({"path": "src/a.py"})' in flattened and "1| line 1" in flattened
 
 
 async def test_loop_without_time_for_a_tool_turn_makes_no_model_call(repo):
