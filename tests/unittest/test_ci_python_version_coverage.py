@@ -87,9 +87,12 @@ def test_every_declared_python_version_is_tested_in_ci() -> None:
     # The floor is the shipped image's minor and no dependency pin splits by interpreter, so the declared set is
     # the floor alone. A per-interpreter pin, or a floor below the docker base, needs a job of its own.
     floor = REQUIRES_PYTHON_MINIMUM.search(
-        tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["project"]["requires-python"]).group(1)
-    base = DOCKER_BASE_VERSION.search(DOCKERFILE.read_text(encoding="utf-8")).group(1)
-    assert floor == base, f"requires-python's floor {floor} is not docker/Dockerfile's base {base}"
+        tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["project"]["requires-python"])
+    base = DOCKER_BASE_VERSION.search(DOCKERFILE.read_text(encoding="utf-8"))
+    assert floor is not None, f"could not parse a requires-python floor out of {PYPROJECT}"
+    assert base is not None, f"could not parse a base Python version out of {DOCKERFILE}"
+    assert floor.group(1) == base.group(1), (
+        f"requires-python's floor {floor.group(1)} is not docker/Dockerfile's base {base.group(1)}")
     assert declared <= tested, (
         f"pyproject declares support for Python {sorted(declared)}, but build-and-test.yaml only "
         f"exercises {sorted(tested)}. Add a job for {sorted(declared - tested)}, or narrow "

@@ -14,7 +14,7 @@ DOCS_EXCLUSIONS = [
 
 def test_docs_only_classifier_excludes_only_documentation_pages() -> None:
     workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
-    step = next(s for s in workflow["jobs"]["classify_changes"]["steps"] if s.get("id") == "docs")
+    step = next(s for s in workflow["jobs"]["build-and-test"]["steps"] if s.get("id") == "docs_pages")
     exclusions = re.findall(r"'(:\([^']*exclude[^']*\)[^']+)'", step["run"])
 
     # Root README.md etc. can become directories containing Python source.
