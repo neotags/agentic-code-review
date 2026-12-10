@@ -105,14 +105,14 @@ async def code_search(ctx: ToolContext, args: dict) -> str:
     for glob in globs:
         argv += ["--glob", _validated_text(glob, "glob", MAX_GLOB_CHARS)]
     argv += ["--", "."]
+    max_bytes = ctx.output_max_tokens * 16  # also tells the kill at the cap from other kills below
     try:
         returncode, output, errors = await run_command_with_stderr(
             argv, cwd=ctx.repo_dir, env=child_env(ctx.home), timeout=TOOL_TIMEOUT_SEC,
-            max_bytes=ctx.output_max_tokens * 16, stderr_max_bytes=RG_STDERR_MAX_BYTES)
+            max_bytes=max_bytes, stderr_max_bytes=RG_STDERR_MAX_BYTES)
     except CommandFailed as e:
         raise ToolError(str(e)) from e
     lines = _search_lines(output)
-    max_bytes = ctx.output_max_tokens * 16
     # 0 = matches, 1 = none. A signal with stdout full is the kill at the output cap: the matches are only cut short.
     capped = returncode < 0 and len(output) >= max_bytes
     if returncode > 1 or (returncode < 0 and not capped):

@@ -400,8 +400,8 @@ async def test_code_search_fails_on_an_rg_error_without_matches(repo, monkeypatc
 
 
 async def test_code_search_long_path_file_error_is_not_an_argument_rejection(repo, monkeypatch):
-    async def fake_run(argv, **kwargs):
-        return 2, b"", f"rg: ./{'d/' * 400}x.py: Permission denied (os error 13)\n".encode()[:2048]
+    async def fake_run(argv, **kwargs):  # the 2 KB cap cuts off the '(os error 13)' suffix
+        return 2, b"", f"rg: ./{'d/' * 1100}x.py: Permission denied (os error 13)\n".encode()[:2048]
 
     monkeypatch.setattr(tools.shutil, "which", lambda name: "/usr/bin/rg")
     monkeypatch.setattr(tools, "run_command_with_stderr", fake_run)
