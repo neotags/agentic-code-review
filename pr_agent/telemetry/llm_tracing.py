@@ -169,7 +169,14 @@ def _register_litellm_logger(config: LLMTracingConfig, provider) -> None:
         duplicate = "otel"
     from litellm.integrations.opentelemetry import OpenTelemetryConfig
 
-    registered = [*(litellm.success_callback or []), *(litellm.failure_callback or []), *(litellm.callbacks or [])]
+    # The handler assigns litellm.success_callback from the settings only after the first command span opens,
+    # so look at the configured lists as well as the LiteLLM globals.
+    from pr_agent.algo.setting_utils import normalize_setting_list
+    from pr_agent.config_loader import global_settings
+    configured = [name for key in ("LITELLM.SUCCESS_CALLBACK", "LITELLM.FAILURE_CALLBACK", "LITELLM.CALLBACKS")
+                  for name in normalize_setting_list(global_settings.get(key, None) or [])]
+    registered = [*(litellm.success_callback or []), *(litellm.failure_callback or []),
+                  *(litellm.callbacks or []), *configured]
     if duplicate in registered:
         get_logger().warning(f"LiteLLM callback '{duplicate}' is also configured; with LLM_TRACING.BACKEND set, "
                              f"each LLM call is exported twice. Remove it from litellm.success/failure_callback.")
@@ -219,7 +226,8 @@ def command_trace(command: str, pr_url: str, git_provider: str = ""):
         if config.include_pr_url and pr_url:
             attributes.update({"pr_agent.pr_url": pr_url, "session.id": pr_url, "langfuse.session.id": pr_url})
         span_cm = tracer.start_as_current_span(f"pr_agent {command}", context=otel_context.Context(), links=links,
-                                               attributes=attributes, record_exception=False)
+                                               attributes=attributes, record_exception=False,
+                                               set_status_on_exception=False)
     except Exception as e:
         get_logger().debug(f"LLM tracing: failed to open the command span: {e}")
         yield None
@@ -240,7 +248,7 @@ def trace_span(name: str, observation_type: str = "span", attributes: dict | Non
         return
     with tracer.start_as_current_span(
         name, attributes={"langfuse.observation.type": observation_type, **(attributes or {})},
-        record_exception=False,
+        record_exception=False, set_status_on_exception=False,
     ) as span:
         yield span
 

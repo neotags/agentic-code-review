@@ -538,6 +538,9 @@ OPENOBSERVE_PASSWORD=<password or ingestion token>
 The credentials can also go in the `[llm_tracing]` section of `.secrets.toml` (`langfuse_public_key`,
 `langfuse_secret_key`, `openobserve_user`, `openobserve_password`). Traces are sent to
 `<langfuse_host>/api/public/otel/v1/traces` or `<openobserve_url>/api/<openobserve_org>/v1/traces`.
+Leave `langfuse_host`, `openobserve_org` and `openobserve_stream` empty to read them from the `LANGFUSE_HOST`,
+`OPENOBSERVE_ORG` and `OPENOBSERVE_STREAM` environment variables; without those, the defaults are
+`https://cloud.langfuse.com`, `default` and `default`.
 
 > **Traces carry the PR's content.** Each generation span includes the full prompt, which contains the diff, and
 > the model's response. Set `[litellm] turn_off_message_logging = true` to export only metadata such as the model,

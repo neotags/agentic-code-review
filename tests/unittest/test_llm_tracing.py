@@ -94,7 +94,10 @@ def traced(request, monkeypatch):
     )
     monkeypatch.setattr(llm_tracing, "load_llm_tracing_config", lambda settings=None: config)
     monkeypatch.setattr(llm_tracing, "_create_exporter", lambda config: exporter)
-    monkeypatch.setattr(litellm, "callbacks", [])
+    # LiteLLM keeps one logger per class for the process, so a logger left by an earlier test would swallow this one.
+    for name in ("callbacks", "success_callback", "failure_callback", "_async_success_callback",
+                 "_async_failure_callback", "input_callback"):
+        monkeypatch.setattr(litellm, name, [])
     llm_tracing._tracing_state.cache_clear()
     registered = len(provider_registry)
     yield exporter
@@ -201,3 +204,76 @@ async def test_explorer_and_tool_calls_are_spans(traced):
     assert "tool unknown" in spans  # a model-supplied name never becomes a span name
     assert explore_span.attributes["pr_agent.agentic.tool_calls"] == 2
     assert explore_span.attributes["gen_ai.usage.input_tokens"] == 20
+
+
+async def test_failing_spans_export_no_exception_text(traced):
+    """The SDK puts "<type>: <message>" in a span's status description unless told not to; messages can carry
+    request content."""
+    secret = "failed to fetch https://github.com/org/private-repo/pull/7"
+    with pytest.raises(RuntimeError):
+        with llm_tracing.command_trace("review", "") as root:
+            with llm_tracing.trace_span("agentic_review.explore", "agent"):
+                raise RuntimeError(secret)
+    del root
+    _flush()
+    spans = traced.get_finished_spans()
+    assert {span.name for span in spans} == {"pr_agent review", "agentic_review.explore"}
+    for span in spans:
+        assert span.status.description is None
+        assert span.events == ()
+        assert secret not in repr(span.attributes)
+
+
+async def test_message_logging_off_strips_prompt_and_response(traced, monkeypatch):
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    llm_tracing.llm_tracing_enabled()
+    with llm_tracing.command_trace("review", "https://github.com/o/r/pull/3"):
+        await litellm.acompletion(
+            model="gpt-4o-mini", messages=[{"role": "user", "content": "SECRET-DIFF"}], mock_response="SECRET-REPLY",
+            metadata=llm_tracing.litellm_trace_metadata(),
+        )
+    for _ in range(100):
+        _flush()
+        if any(span.name != "pr_agent review" for span in traced.get_finished_spans()):
+            break
+        await asyncio.sleep(0.1)
+    spans = traced.get_finished_spans()
+    assert any(span.name != "pr_agent review" for span in spans), "no LLM span was exported"
+    exported = repr([(span.attributes, span.events) for span in spans])
+    assert "SECRET-DIFF" not in exported
+    assert "SECRET-REPLY" not in exported
+
+
+def test_environment_fallbacks_apply_with_the_packaged_defaults(monkeypatch):
+    """configuration.toml leaves host, org and stream empty so the standard environment variables are honoured."""
+    from pr_agent.config_loader import global_settings
+
+    monkeypatch.setenv("LANGFUSE_HOST", "https://langfuse.internal")
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk")
+    monkeypatch.setenv("OPENOBSERVE_URL", "https://o2.internal")
+    monkeypatch.setenv("OPENOBSERVE_ORG", "team")
+    monkeypatch.setenv("OPENOBSERVE_STREAM", "llm")
+    monkeypatch.setenv("OPENOBSERVE_USER", "u")
+    monkeypatch.setenv("OPENOBSERVE_PASSWORD", "p")
+    monkeypatch.setitem(global_settings.llm_tracing, "backend", "langfuse")
+    assert llm_tracing.load_llm_tracing_config().endpoint == "https://langfuse.internal/api/public/otel/v1/traces"
+    monkeypatch.setitem(global_settings.llm_tracing, "backend", "openobserve")
+    config = llm_tracing.load_llm_tracing_config()
+    assert config.endpoint == "https://o2.internal/api/team/v1/traces"
+    assert config.headers["stream-name"] == "llm"
+
+
+@pytest.mark.parametrize("setting", ["LITELLM.SUCCESS_CALLBACK", "LITELLM.FAILURE_CALLBACK"])
+def test_duplicate_callback_in_settings_warns(traced, monkeypatch, setting):
+    """The handler assigns litellm.success_callback only after the first command span opens."""
+    from pr_agent.config_loader import global_settings
+
+    messages = []
+    sink = llm_tracing.get_logger().add(lambda message: messages.append(message.record["message"]))
+    monkeypatch.setitem(global_settings, setting, ["otel", "langfuse_otel"])
+    try:
+        llm_tracing.llm_tracing_enabled()
+    finally:
+        llm_tracing.get_logger().remove(sink)
+    assert any("exported twice" in message for message in messages)
