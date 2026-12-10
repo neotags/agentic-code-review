@@ -21,6 +21,7 @@
 # supply executable template expressions.
 #
 # bedrock: guardrail settings are host-only so a repository cannot disable or swap the guardrail.
+# llm_tracing: exports prompts and responses to an operator-chosen backend, so a repository cannot redirect it.
 # custom_labels and config.enable_custom_labels are host-only because every configured custom label
 # is treated as PR-Agent-owned and may be removed when it is absent from the generated label set.
 REPO_OVERRIDABLE_KEYS_BY_HOST_SECTION = {
@@ -29,6 +30,7 @@ REPO_OVERRIDABLE_KEYS_BY_HOST_SECTION = {
     "prompt_fragments": frozenset(),
     "bedrock": frozenset(),
     "custom_labels": frozenset(),
+    "llm_tracing": frozenset(),
 }
 
 _CONNECTION_KEY_SUFFIXES = ("url", "base_url", "endpoint", "org", "key", "token", "secret")

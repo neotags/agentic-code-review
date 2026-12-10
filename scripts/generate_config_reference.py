@@ -122,6 +122,10 @@ SECTION_DOCS = {
         "Additional configurations",
         "../usage-guide/additional_configurations.md#built-in-opentelemetry-command-telemetry",
     ),
+    "llm_tracing": (
+        "LLM tracing",
+        "../usage-guide/additional_configurations.md#llm-tracing-to-langfuse-or-openobserve",
+    ),
     "pr_similar_issue": ("Similar Issues", "../commands/similar_issues.md#selecting-a-vector-database"),
     "pinecone": ("Pinecone", "../commands/similar_issues.md#pinecone-configuration"),
     "lancedb": ("LanceDB", "../commands/similar_issues.md#lancedb-configuration"),

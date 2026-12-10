@@ -598,6 +598,23 @@ See [Additional configurations](../usage-guide/additional_configurations.md#buil
 | `include_error_details` | false | set to true to attach exception messages and rejected-command text to spans (may expose PR URLs, repo names, or other request content) |
 
 
+## `[llm_tracing]` {#llm_tracing}
+
+See [LLM tracing](../usage-guide/additional_configurations.md#llm-tracing-to-langfuse-or-openobserve).
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `backend` | "" | "langfuse" or "openobserve" to export one trace per command (LLM calls and agentic tool calls); empty = disabled |
+| `service_name` | "pr-agent" | service.name resource attribute of exported traces |
+| `environment` | "" | deployment.environment resource attribute, e.g. "production"; empty = unset |
+| `timeout` | 5 | seconds; deadline per OTLP export call |
+| `include_pr_url` | true | attach the PR URL to the command span and use it as the trace's session id |
+| `langfuse_host` | "https://cloud.langfuse.com" | Langfuse base URL; keys go in .secrets.toml or LANGFUSE_PUBLIC_KEY/LANGFUSE_SECRET_KEY |
+| `openobserve_url` | "" | OpenObserve base URL, e.g. "https://openobserve.example.com"; credentials go in .secrets.toml |
+| `openobserve_org` | "default" | OpenObserve organization that receives the traces |
+| `openobserve_stream` | "default" | OpenObserve traces stream name |
+
+
 ## `[pr_similar_issue]` {#pr_similar_issue}
 
 See [Similar Issues](../commands/similar_issues.md#selecting-a-vector-database).
