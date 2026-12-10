@@ -17,7 +17,7 @@ maintainers = [
 
 description = "PR-Agent aims to help efficiently review and handle pull requests, by providing AI feedback and suggestions."
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.14"
 keywords = ["AI", "Agents", "Pull Request", "Automation", "Code Review"]
 license = { file = "LICENSE" }
 
@@ -112,10 +112,8 @@ codecommit = ["boto3==1.43.126"]
 gitea = ["giteapy==1.0.8"]
 google = [
   "google-cloud-aiplatform==2.7.0",
-  # google-cloud-aiplatform==1.154.0 requires storage <4,>=1.32.0 on py<3.13 and <4,>=3.10.0 on py>=3.13.
-  # Pin per-Python so existing installs are unchanged and py3.13 resolves. See #2480.
-  "google-cloud-storage==2.10.0; python_version < '3.13'",
-  "google-cloud-storage==3.12.0; python_version >= '3.13'",
+  # google-cloud-aiplatform requires storage <4,>=3.10.0 on py>=3.13 (#2480); the floor is 3.14.
+  "google-cloud-storage==3.12.0",
   # Keep protobuf explicit to lock the transitive version resolved with the gRPC dependency stack.
   # Revalidate compatibility when updating grpcio-status or related Google/gRPC dependencies.
   "protobuf==7.36.2",
@@ -171,7 +169,7 @@ required-version = ">=0.13.10"
 
 [tool.ruff]
 line-length = 120
-target-version = "py312"
+target-version = "py314"
 unsafe-fixes=false
 preview=false
 

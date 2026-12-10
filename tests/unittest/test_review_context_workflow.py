@@ -324,14 +324,14 @@ def test_hardening_runs_on_pull_requests_with_verified_grammars():
     assert checkout["uses"].startswith("actions/checkout@")
     assert checkout["with"] == {"persist-credentials": False}  # exercise the PR's code with no saved token
     deps = HARDENING_STEPS["hardening-dependencies"]["run"]
-    assert "uv sync --frozen --python 3.12" in deps
+    assert "uv sync --frozen --python 3.14" in deps
     assert "uv pip install --python .venv/bin/python" in deps
     assert "--require-hashes --only-binary :all:" in deps
     assert "/v1.22.1/parsers-linux-x86_64.tar.zst" in deps
     assert deps.index("sha256sum --check") < deps.index("tar --zstd")
     test = HARDENING_STEPS["hardening-test"]
     assert test["env"] == {"GRAMMAR_CACHE": "${{ runner.temp }}/review-context-grammars", "PYTHONPATH": "."}
-    assert test["run"] == "uv run --frozen --python 3.12 pytest scripts/review_context -q"
+    assert test["run"] == "uv run --frozen --python 3.14 pytest scripts/review_context -q"
     steps = HARDENING_JOB["steps"]
     assert steps.index(HARDENING_STEPS["hardening-dependencies"]) < steps.index(test)
 

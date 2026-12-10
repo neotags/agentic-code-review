@@ -92,7 +92,7 @@ class _Turn(NamedTuple):
         return self.role in _USER_ROLES
 
 
-def _split_turns(text: str) -> list["_Turn"]:
+def _split_turns(text: str) -> list[_Turn]:
     """Conservative on purpose: a blob must open with a role label AND carry at least two."""
     if not text:
         return []
@@ -316,7 +316,7 @@ def _pr_fetch_failed_fallback(pr_url: str) -> str:
             f"Paste the unified diff directly, or supply a git access token.")
 
 
-async def _run_pr_agent(target: str, verb: str) -> "RouteResult":
+async def _run_pr_agent(target: str, verb: str) -> RouteResult:
     """Run a review/improve/describe verb via PRAgent.handle_request, defensively.
     publish_output=false makes the commands render into get_settings().data instead of the real PR;
     propagate_command_errors makes them re-raise, so a failure cannot read back as an empty run."""
@@ -339,7 +339,7 @@ async def _run_pr_agent(target: str, verb: str) -> "RouteResult":
     return RouteResult(artifact, ok=True) if artifact else RouteResult(_empty_fallback(verb), ok=True)
 
 
-async def _run_ask(target: str, question: str) -> "RouteResult":
+async def _run_ask(target: str, question: str) -> RouteResult:
     """Use the same policy boundary as other verbs; preserve literal question text."""
     from pr_agent.agent.pr_agent import PRAgent
     settings = get_settings()
@@ -373,7 +373,7 @@ def _simple_languages(files) -> dict:
     return langs
 
 
-async def _run_on_diff(diff_body: str, verb: str, text: str, title: str, empty_ok: bool = True) -> "RouteResult":
+async def _run_on_diff(diff_body: str, verb: str, text: str, title: str, empty_ok: bool = True) -> RouteResult:
     """Parse a unified diff, install it as MOSAICO.INPUT under the mosaico_diff provider,
     and run the verb (token-free). Empty parse -> empty fallback (ok=True) when empty_ok is
     True (supplied-diff path); failure (ok=False) when empty_ok is False (PR-URL path, where
@@ -396,7 +396,7 @@ async def _run_on_diff(diff_body: str, verb: str, text: str, title: str, empty_o
     return await _run_pr_agent("mosaico://supplied-diff", verb)
 
 
-async def route_and_run_result(user_text: str, *, context_history: list[str] | None = None) -> "RouteResult":
+async def route_and_run_result(user_text: str, *, context_history: list[str] | None = None) -> RouteResult:
     """Route inbound text; keep A2A context_history as literal user messages. Never raises."""
     try:
         text = user_text or ""
