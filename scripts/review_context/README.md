@@ -10,10 +10,10 @@ Every language is handled by one class driven by tree-sitter tags queries, cover
 
 ## Run
 
-The pinned builder environment targets CPython 3.12 on Linux x86_64. Install its two wheels with hash checking and verify the versioned grammar archive before extracting it (GNU tar and zstd are required):
+The pinned builder environment targets CPython 3.14 on Linux x86_64. Install its two wheels with hash checking and verify the versioned grammar archive before extracting it (GNU tar and zstd are required):
 
 ```bash
-uv venv --python 3.12 /tmp/review-context-venv
+uv venv --python 3.14 /tmp/review-context-venv
 uv pip install --python /tmp/review-context-venv/bin/python --require-hashes --only-binary :all: \
   -r scripts/review_context/requirements.txt
 mkdir -p /tmp/review-context-grammars
@@ -76,4 +76,4 @@ The workflow separates three jobs:
 
 Failed context preparation, dependency verification, fetching, parsing, upload/download, or artifact validation preserves diff-only review. The first deployment also falls back while the default branch lacks the tooling. The parse step has a 150-second outer limit; dependency setup has its own two-minute limit. The keyed job still requires successful authorization even when the context job fails or is skipped.
 
-Run the workflow shell tests with `PYTHONPATH=. uv run pytest tests/unittest/test_review_context_workflow.py -q`. They require Bash, Git, jq and GNU timeout; shell cases skip with a reason when a tool is missing, including jq in the minimal Docker test image. The workflow structure check still runs there. The tests execute real workflow scripts against a local Git remote with a modified target-branch builder, stub the API/installer, and exercise authorization, replay, SHA mismatch, stale output, checksum failure, invalid artifacts and untrusted artifact contents. Builder tests use verified native grammars and hostile repositories, including path escaping. The `build-and-test` workflow runs them in a dedicated Python 3.12 job on every PR to `main`, using the hash-pinned wheels and verified grammar archive; setup or test failures fail the job. Local tests do not validate live GitHub event delivery or the sponsored Docker action.
+Run the workflow shell tests with `PYTHONPATH=. uv run pytest tests/unittest/test_review_context_workflow.py -q`. They require Bash, Git, jq and GNU timeout; shell cases skip with a reason when a tool is missing, including jq in the minimal Docker test image. The workflow structure check still runs there. The tests execute real workflow scripts against a local Git remote with a modified target-branch builder, stub the API/installer, and exercise authorization, replay, SHA mismatch, stale output, checksum failure, invalid artifacts and untrusted artifact contents. Builder tests use verified native grammars and hostile repositories, including path escaping. The `build-and-test` workflow runs them in a dedicated Python 3.14 job on every PR to `main`, using the hash-pinned wheels and verified grammar archive; setup or test failures fail the job. Local tests do not validate live GitHub event delivery or the sponsored Docker action.
