@@ -723,10 +723,10 @@ class GitProvider(ABC):
     def get_incremental_commits(self, is_incremental) -> None:
         return None
 
-    def get_pr_commits(self) -> list["PRCommit"] | None:
+    def get_pr_commits(self) -> list[PRCommit] | None:
         return None
 
-    def set_commit_review_scope(self, commit: "PRCommit", incremental: "IncrementalPR") -> str | None:
+    def set_commit_review_scope(self, commit: PRCommit, incremental: IncrementalPR) -> str | None:
         raise NotImplementedError
 
     @abstractmethod

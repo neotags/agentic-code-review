@@ -311,7 +311,7 @@ class ToolRegistry:
     log: list = field(default_factory=list)  # audit: tool name, argument keys, result size
 
     @classmethod
-    def build(cls, ctx: ToolContext, enabled, index_ready: bool = False) -> "ToolRegistry":
+    def build(cls, ctx: ToolContext, enabled, index_ready: bool = False) -> ToolRegistry:
         registry = cls(ctx)
         for tool in ALL_TOOLS:
             if tool.name not in enabled or (tool.requires_index and not index_ready):

@@ -302,7 +302,9 @@ class PRSimilarIssue:
                 issues_to_update = []
                 issues_paginated_list = repo_obj.get_issues(state='all')
                 issues = (issue for issue in issues_paginated_list if not _is_pull_request(issue))
-                for batch in batched(islice(issues, max(0, self.max_issues_to_scan)), ISSUE_LOOKUP_BATCH_SIZE):
+                batches = batched(
+                    islice(issues, max(0, self.max_issues_to_scan)), ISSUE_LOOKUP_BATCH_SIZE, strict=False)
+                for batch in batches:
                     issue_ids = [f"issue_{issue.number}.issue" for issue in batch]
                     res = self.pinecone_index.fetch(ids=issue_ids, namespace=self.pinecone_namespace).to_dict()
                     indexed_ids = {
@@ -438,7 +440,9 @@ class PRSimilarIssue:
                 issues_to_update = []
                 issues_paginated_list = repo_obj.get_issues(state='all')
                 issues = (issue for issue in issues_paginated_list if not _is_pull_request(issue))
-                for batch in batched(islice(issues, max(0, self.max_issues_to_scan)), ISSUE_LOOKUP_BATCH_SIZE):
+                batches = batched(
+                    islice(issues, max(0, self.max_issues_to_scan)), ISSUE_LOOKUP_BATCH_SIZE, strict=False)
+                for batch in batches:
                     point_ids = [
                         uuid.uuid5(uuid.NAMESPACE_DNS, f"{repo_name_for_index}:issue_{issue.number}.issue").hex
                         for issue in batch
@@ -609,7 +613,7 @@ class PRSimilarIssue:
         issue_str = f"Issue Header: \"{header}\"\n\nIssue Body:\n{body}"
         return issue_str, comments, number
 
-    def _collect_issue_corpus(self, issues_list, repo_name_for_index) -> "Corpus":
+    def _collect_issue_corpus(self, issues_list, repo_name_for_index) -> Corpus:
         """Collect indexable issues and comments without backend completion markers."""
         corpus = Corpus()
         counter = 0

@@ -1,11 +1,12 @@
 """Guard: every interpreter pyproject singles out is exercised by build-and-test.yaml.
 
-`requires-python = ">=3.12"` on its own is open-ended, but the per-interpreter
-dependency pins say which minors support is actually claimed for -- currently
-google-cloud-storage, split at `python_version >= '3.13'` for #2480. CI used to
+`requires-python` on its own is open-ended, and per-interpreter dependency pins
+(google-cloud-storage was split at `python_version >= '3.13'` for #2480) say
+which further minors support is claimed for. CI used to
 run only inside docker/Dockerfile's base image, so whichever minor that image
 did not carry went declared and never tested (#3187). The base has since moved
-to 3.14 (#3294), which is why both declared minors now need native jobs.
+to 3.14 (#3294), and requires-python followed it, so the docker job is the only
+unit-test run and the pins no longer split by interpreter.
 
 Keep docker/Dockerfile.lambda on the same Python minor: #3294 left the
 Lambda image behind on 3.12 while the main Dockerfile moved to 3.14. The sync
@@ -83,14 +84,12 @@ def test_every_declared_python_version_is_tested_in_ci() -> None:
     declared = _declared_python_versions()
     tested = _tested_python_versions()
 
-    # Without a conditional pin the declared set collapses to the floor alone,
-    # which the docker base always satisfies -- the assertion below would then
-    # pass vacuously however little CI actually ran.
-    assert len(declared) > 1, (
-        f"Parsed no per-interpreter pin out of pyproject's dependencies, so this guard would "
-        f"pass vacuously. Either the pins are gone (and requires-python should be narrowed to "
-        f"match) or {PIN_MARKER_VERSION.pattern!r} has gone stale."
-    )
+    # The floor is the shipped image's minor and no dependency pin splits by interpreter, so the declared set is
+    # the floor alone. A per-interpreter pin, or a floor below the docker base, needs a job of its own.
+    floor = REQUIRES_PYTHON_MINIMUM.search(
+        tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["project"]["requires-python"]).group(1)
+    base = DOCKER_BASE_VERSION.search(DOCKERFILE.read_text(encoding="utf-8")).group(1)
+    assert floor == base, f"requires-python's floor {floor} is not docker/Dockerfile's base {base}"
     assert declared <= tested, (
         f"pyproject declares support for Python {sorted(declared)}, but build-and-test.yaml only "
         f"exercises {sorted(tested)}. Add a job for {sorted(declared - tested)}, or narrow "
