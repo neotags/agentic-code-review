@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import json
 import time
 
 import litellm
@@ -280,3 +281,51 @@ def test_duplicate_callback_in_settings_warns(traced, monkeypatch, setting):
     finally:
         llm_tracing.get_logger().remove(sink)
     assert any("exported twice" in message for message in messages)
+
+
+@pytest.mark.parametrize("pr_url, project", [
+    ("https://gitlab.bitdeer.vip/AICloud/mods/neocloud-sre/sre-gitops/-/merge_requests/701",
+     "AICloud/mods/neocloud-sre/sre-gitops"),
+    ("https://github.com/neotags/agentic-code-review/pull/6", "neotags/agentic-code-review"),
+    ("https://bitbucket.org/ws/repo/pull-requests/3", "ws/repo"),
+    ("https://example.com/plain", "plain"),
+])
+def test_project_path(pr_url, project):
+    assert llm_tracing._project_path(pr_url) == project
+
+
+def test_root_span_carries_user_first_message_and_run_totals(traced):
+    from decimal import Decimal
+
+    from pr_agent.algo.run_details import init_run_details
+
+    pr_url = "https://gitlab.bitdeer.vip/AICloud/mods/neocloud-sre/sre-gitops/-/merge_requests/701"
+    with llm_tracing.command_trace("review", pr_url, "gitlab"):
+        details = init_run_details()
+        details.prompt_tokens, details.completion_tokens, details.total_tokens = 192_000, 5_600, 197_600
+        details.total_cost_usd, details.known_cost_call_count = Decimal("1.25"), 2
+        details.model_used = "openai/claude-opus"
+    _flush()
+    (span,) = traced.get_finished_spans()
+    attrs = span.attributes
+    assert attrs["user.id"] == "AICloud/mods/neocloud-sre/sre-gitops"
+    assert json.loads(attrs["gen_ai.input.messages"]) == [
+        {"role": "user", "parts": [{"type": "text", "content": f"/review {pr_url}"}]}]
+    assert attrs["gen_ai.usage.input_tokens"] == 192_000
+    assert attrs["gen_ai.usage.output_tokens"] == 5_600
+    assert attrs["gen_ai.usage.total_tokens"] == 197_600
+    assert attrs["gen_ai.usage.cost"] == 1.25
+    assert attrs["gen_ai.request.model"] == "openai/claude-opus"
+
+
+def test_user_and_url_are_left_out_without_include_pr_url(traced, monkeypatch):
+    config = llm_tracing.load_llm_tracing_config()
+    monkeypatch.setattr(llm_tracing, "load_llm_tracing_config", lambda settings=None: llm_tracing.LLMTracingConfig(
+        **{**config.__dict__, "include_pr_url": False}))
+    llm_tracing._tracing_state.cache_clear()
+    with llm_tracing.command_trace("review", "https://gitlab.example/g/r/-/merge_requests/1"):
+        pass
+    _flush()
+    (span,) = traced.get_finished_spans()
+    assert "user.id" not in span.attributes
+    assert json.loads(span.attributes["gen_ai.input.messages"])[0]["parts"][0]["content"] == "/review"

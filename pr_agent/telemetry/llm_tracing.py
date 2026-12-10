@@ -12,8 +12,10 @@ fails open: a tracing error is logged and the command runs untraced.
 import base64
 import contextlib
 import functools
+import json
 import os
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
 from opentelemetry import context as otel_context
 from opentelemetry import trace
@@ -199,6 +201,39 @@ def _tracer():
     return state[1] if state else None
 
 
+_PR_PATH_MARKERS = ("/-/merge_requests/", "/merge_requests/", "/pull-requests/", "/pullrequest/", "/pull/")
+
+
+def _project_path(pr_url: str) -> str:
+    """The repository path of a PR/MR URL, e.g. ``group/sub/repo``; "" when the URL has none."""
+    path = urlparse(pr_url).path.strip("/")
+    for marker in _PR_PATH_MARKERS:
+        index = f"/{path}".find(marker)
+        if index > 0:
+            return path[:index - 1][:200]
+    return path[:200]
+
+
+def _record_run_totals(span) -> None:
+    """Put the command's token, cost and model totals on the root span, where session views read them."""
+    from pr_agent.algo.run_details import get_run_details
+
+    details = get_run_details()
+    if details is None or not span.is_recording():
+        return
+    for key, value in (
+        ("gen_ai.usage.input_tokens", details.prompt_tokens),
+        ("gen_ai.usage.output_tokens", details.completion_tokens),
+        ("gen_ai.usage.total_tokens", details.total_tokens),
+    ):
+        if value:
+            span.set_attribute(key, int(value))
+    if details.known_cost_call_count:
+        span.set_attribute("gen_ai.usage.cost", float(details.total_cost_usd))
+    if details.model_used:
+        span.set_attribute("gen_ai.request.model", details.model_used)
+
+
 @contextlib.contextmanager
 def command_trace(command: str, pr_url: str, git_provider: str = ""):
     """Open the root span of one command's trace; a no-op when LLM tracing is off.
@@ -223,8 +258,15 @@ def command_trace(command: str, pr_url: str, git_provider: str = ""):
         }
         if git_provider:
             attributes["vcs.provider.name"] = git_provider
+        # The first message is the invocation, never the prompt (the diff): it stays when message logging is off.
+        invocation = f"/{command} {pr_url}" if config.include_pr_url and pr_url else f"/{command}"
+        attributes["gen_ai.input.messages"] = json.dumps(
+            [{"role": "user", "parts": [{"type": "text", "content": invocation}]}])
         if config.include_pr_url and pr_url:
             attributes.update({"pr_agent.pr_url": pr_url, "session.id": pr_url, "langfuse.session.id": pr_url})
+            if project := _project_path(pr_url):
+                # Session views group by user; the repository is the adopter this deployment can name cheaply.
+                attributes.update({"user.id": project, "langfuse.user.id": project})
         span_cm = tracer.start_as_current_span(f"pr_agent {command}", context=otel_context.Context(), links=links,
                                                attributes=attributes, record_exception=False,
                                                set_status_on_exception=False)
@@ -238,6 +280,8 @@ def command_trace(command: str, pr_url: str, git_provider: str = ""):
         except BaseException as e:
             mark_span_failed(span, type(e).__name__)
             raise
+        finally:
+            _record_run_totals(span)
 
 
 @contextlib.contextmanager
