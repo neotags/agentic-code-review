@@ -241,7 +241,7 @@ jobs:
         run: |
           set -euo pipefail
           tooling="$GITHUB_WORKSPACE/tooling/scripts/review_context"
-          uv venv --python 3.12 "$RUNNER_TEMP/review-context-venv"
+          uv venv --python 3.14 "$RUNNER_TEMP/review-context-venv"
           uv pip install --python "$RUNNER_TEMP/review-context-venv/bin/python" \
             --require-hashes --only-binary :all: -r "$tooling/requirements.txt"
           grammars="$RUNNER_TEMP/review-context-grammars"

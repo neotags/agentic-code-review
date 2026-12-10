@@ -11,9 +11,8 @@ import time
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
-from typing import Optional
 
-_run_details: ContextVar[Optional["RunDetails"]] = ContextVar(
+_run_details: ContextVar[RunDetails | None] = ContextVar(
     "pr_agent_run_details", default=None
 )
 

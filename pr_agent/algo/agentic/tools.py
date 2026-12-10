@@ -12,7 +12,7 @@ import os
 import shutil
 from dataclasses import dataclass, field
 
-from pr_agent.algo.agentic.sandbox import CommandFailed, child_env, git_env, run_command
+from pr_agent.algo.agentic.sandbox import CommandFailed, child_env, git_env, run_command, run_command_with_stderr
 from pr_agent.algo.token_budget import clip_tokens
 from pr_agent.log import get_logger
 
@@ -25,6 +25,7 @@ MAX_QUERY_CHARS = 300
 MAX_SYMBOL_CHARS = 200
 CODEGRAPH_EXPLORE_MAX_FILES = 4
 TOOL_TIMEOUT_SEC = 20
+RG_STDERR_MAX_BYTES = 2048
 _DENIED_DIRS = {".git", ".codegraph"}
 _DENIED_NAMES = (".env", ".env.*", "*.pem", "*.key", "id_rsa*", "id_ed25519*", ".secrets.toml", "*.p12", "*.pfx")
 
@@ -104,14 +105,52 @@ async def code_search(ctx: ToolContext, args: dict) -> str:
     for glob in globs:
         argv += ["--glob", _validated_text(glob, "glob", MAX_GLOB_CHARS)]
     argv += ["--", "."]
+    max_bytes = ctx.output_max_tokens * 16  # also tells the kill at the cap from other kills below
     try:
-        returncode, output = await run_command(
+        returncode, output, errors = await run_command_with_stderr(
             argv, cwd=ctx.repo_dir, env=child_env(ctx.home), timeout=TOOL_TIMEOUT_SEC,
-            max_bytes=ctx.output_max_tokens * 16)
+            max_bytes=max_bytes, stderr_max_bytes=RG_STDERR_MAX_BYTES)
     except CommandFailed as e:
         raise ToolError(str(e)) from e
-    if returncode not in (0, 1):  # 1 = no match
-        raise ToolError("search failed; check the pattern syntax (Rust regex)")
+    lines = _search_lines(output)
+    # 0 = matches, 1 = none. A signal with stdout full is the kill at the output cap: the matches are only cut short.
+    capped = returncode < 0 and len(output) >= max_bytes
+    if returncode > 1 or (returncode < 0 and not capped):
+        rejection = _rg_rejection(errors)
+        if rejection and not lines:
+            raise ToolError(f"rg rejected the arguments (Rust regex: no look-around, no backreferences, no \\n; "
+                            f"globs are gitignore-style):\n{rejection}")
+        # Matches plus an error (an unreadable file), or an error that is not about the arguments.
+        message = errors.decode("utf-8", "replace").strip()
+        get_logger().warning("agentic_review: rg exited with an error",
+                             artifact={"returncode": returncode, "stderr": message.splitlines()[0][:200] if message
+                                       else ""})
+        if not lines:
+            raise ToolError("search failed")
+    if not lines:
+        return "No matches."
+    return "\n".join(lines)
+
+
+def _rg_rejection(stderr: bytes) -> str:
+    """rg's complaint about the pattern or a glob, without its hints about flags the model cannot pass; '' if none.
+
+    A file-level error (``rg: ./path: ... (os error N)``) is not about the arguments, so it gives ''. Only the start
+    of rg's own line is checked: a rejected pattern, echoed on an indented line, may contain "(os error", and a long
+    path can push the suffix past the stderr cap.
+    """
+    kept = []
+    # Split on "\n" only, as rg does: splitlines() would also break an echoed pattern at "\r" or "\u2028".
+    for line in stderr.decode("utf-8", "replace").split("\n"):
+        if line.startswith("Consider enabling"):  # --pcre2 / --multiline hints, and what follows them
+            break
+        if line.startswith(("rg: ./", "rg: .:")):  # rg names the path first; its argument errors never start so
+            return ""
+        kept.append(line)
+    return "\n".join(kept).strip()
+
+
+def _search_lines(output: bytes) -> list[str]:
     lines = []
     for raw in output.splitlines():
         try:
@@ -127,9 +166,7 @@ async def code_search(ctx: ToolContext, args: dict) -> str:
         text = ((data.get("lines") or {}).get("text") or "").rstrip("\n")
         separator = ":" if event["type"] == "match" else "-"
         lines.append(f"{path}{separator}{data.get('line_number')}{separator} {text}")
-    if not lines:
-        return "No matches."
-    return "\n".join(lines)
+    return lines
 
 
 async def read_file(ctx: ToolContext, args: dict) -> str:
@@ -274,7 +311,7 @@ class ToolRegistry:
     log: list = field(default_factory=list)  # audit: tool name, argument keys, result size
 
     @classmethod
-    def build(cls, ctx: ToolContext, enabled, index_ready: bool = False) -> "ToolRegistry":
+    def build(cls, ctx: ToolContext, enabled, index_ready: bool = False) -> ToolRegistry:
         registry = cls(ctx)
         for tool in ALL_TOOLS:
             if tool.name not in enabled or (tool.requires_index and not index_ready):

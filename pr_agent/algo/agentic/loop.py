@@ -53,6 +53,38 @@ def _tool_message(call: dict, content: str) -> dict:
     return {"role": "tool", "tool_call_id": call.get("id") or "", "content": content}
 
 
+def _as_text(messages: list[dict]) -> list[dict]:
+    """The history with tool calls and results as plain text, for the final turn, which sends no tools.
+
+    Bedrock rejects a request whose history holds tool calls but which has no ``tools`` (litellm: "Bedrock doesn't
+    support tool calling without `tools=` param specified"), and other providers may too.
+    """
+    names, flat = {}, []
+    for message in messages:
+        if message.get("role") == "assistant" and message.get("tool_calls"):
+            calls = []
+            for call in message["tool_calls"]:
+                function = call.get("function") or {}
+                names[call.get("id") or ""] = function.get("name") or "?"
+                calls.append(f"Called {function.get('name') or '?'}({function.get('arguments') or ''})")
+            flat.append({"role": "assistant", "content": "\n".join(filter(None, [message.get("content"), *calls]))})
+        elif message.get("role") == "tool":
+            name = names.get(message.get("tool_call_id") or "", "the tool")
+            flat.append({"role": "user", "content": f"Result of {name}:\n{message.get('content') or ''}"})
+        else:
+            flat.append(message)
+    # Tool results, several per turn, then the budget message: merge runs of user messages, since Anthropic-family
+    # APIs require user and assistant turns to alternate and not every proxy merges them.
+    merged = []
+    for message in flat:
+        if merged and message.get("role") == "user" and merged[-1].get("role") == "user":
+            text = f"{merged[-1].get('content') or ''}\n\n{message.get('content') or ''}"
+            merged[-1] = {**merged[-1], "content": text}
+        else:
+            merged.append(message)
+    return merged
+
+
 async def explore(handler, model: str, system: str, user: str, registry, budget: Budget,
                   final_turn_reserve_sec: float = 20.0) -> ExploreResult:
     """Run the explorer until it answers without tool calls or the budget is spent, then force a final answer.
@@ -98,8 +130,8 @@ async def _explore(handler, model: str, system: str, user: str, registry, budget
     if not tool_counts:
         # Less time was left than the final-turn reserve, so no tool ran: a final call could only guess from the diff.
         return ExploreResult("", budget, tool_counts)
-    messages.append({"role": "user", "content": BUDGET_REACHED_MESSAGE})
+    final_messages = _as_text([*messages, {"role": "user", "content": BUDGET_REACHED_MESSAGE}])
     timeout = max(budget.remaining_sec(), 1.0)
-    response = await asyncio.wait_for(handler.chat_completion_with_tools(model, messages, None), timeout)
+    response = await asyncio.wait_for(handler.chat_completion_with_tools(model, final_messages, None), timeout)
     budget.add(response.usage)
     return ExploreResult(_explored(response.content, tool_counts), budget, tool_counts)
