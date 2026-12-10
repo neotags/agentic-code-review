@@ -72,7 +72,16 @@ def _as_text(messages: list[dict]) -> list[dict]:
             flat.append({"role": "user", "content": f"Result of {name}:\n{message.get('content') or ''}"})
         else:
             flat.append(message)
-    return flat
+    # Tool results, several per turn, then the budget message: merge runs of user messages, since Anthropic-family
+    # APIs require user and assistant turns to alternate and not every proxy merges them.
+    merged = []
+    for message in flat:
+        if merged and message.get("role") == "user" and merged[-1].get("role") == "user":
+            text = f"{merged[-1].get('content') or ''}\n\n{message.get('content') or ''}"
+            merged[-1] = {**merged[-1], "content": text}
+        else:
+            merged.append(message)
+    return merged
 
 
 async def explore(handler, model: str, system: str, user: str, registry, budget: Budget,
@@ -100,7 +109,7 @@ async def explore(handler, model: str, system: str, user: str, registry, budget:
     if not tool_counts:
         # Less time was left than the final-turn reserve, so no tool ran: a final call could only guess from the diff.
         return ExploreResult("", budget, tool_counts)
-    final_messages = [*_as_text(messages), {"role": "user", "content": BUDGET_REACHED_MESSAGE}]
+    final_messages = _as_text([*messages, {"role": "user", "content": BUDGET_REACHED_MESSAGE}])
     timeout = max(budget.remaining_sec(), 1.0)
     response = await asyncio.wait_for(handler.chat_completion_with_tools(model, final_messages, None), timeout)
     budget.add(response.usage)

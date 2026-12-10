@@ -465,6 +465,17 @@ async def test_loop_runs_tools_then_returns_final_notes(repo):
     assert result.tool_calls == {"read_file": 1}
 
 
+async def test_loop_final_turn_merges_parallel_tool_results_into_one_user_message(repo):
+    calls = [_call("read_file", {"path": "src/a.py"}, "c1"), _call("list_files", {}, "c2")]
+    handler = ScriptedHandler([_turn(calls=calls), _turn(content="final notes")])
+    registry = ToolRegistry.build(repo, ["read_file", "list_files"])
+    await explore(handler, "m", "s", "u", registry, Budget(1, 10_000, time.monotonic() + 60), final_turn_reserve_sec=0)
+    final = handler.calls[-1]["messages"]
+    assert [m["role"] for m in final] == ["system", "user", "assistant", "user"]
+    assert "Result of read_file:" in final[-1]["content"] and "Result of list_files:" in final[-1]["content"]
+    assert final[-1]["content"].endswith(BUDGET_REACHED_MESSAGE)
+
+
 @pytest.mark.parametrize(("max_iterations", "max_tokens", "tool_turns"), [
     (1, 10_000, 1),  # iteration budget: one tool turn, then the forced final answer
     (5, 15, 2),      # token budget: 11 then 22 tokens used
@@ -478,10 +489,12 @@ async def test_loop_exhaustion_forces_one_tool_less_final_call(repo, max_iterati
     assert result.notes == "final notes"
     final = handler.calls[-1]
     assert final["tools"] is None
-    assert final["messages"][-1]["content"] == BUDGET_REACHED_MESSAGE
+    assert final["messages"][-1]["content"].endswith(BUDGET_REACHED_MESSAGE)
     # Without tools in the request, Bedrock (and litellm in front of it) rejects tool calls in the history, so the
     # final turn carries them as plain text.
     assert all(m["role"] != "tool" and "tool_calls" not in m for m in final["messages"])
+    roles = [m["role"] for m in final["messages"]]
+    assert all(a != b for a, b in zip(roles, roles[1:], strict=False)), roles  # Anthropic-family APIs alternate
     flattened = "\n".join(m["content"] or "" for m in final["messages"])
     assert 'read_file({"path": "src/a.py"})' in flattened and "1| line 1" in flattened
 
