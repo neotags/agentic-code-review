@@ -105,15 +105,17 @@ async def code_search(ctx: ToolContext, args: dict) -> str:
     for glob in globs:
         argv += ["--glob", _validated_text(glob, "glob", MAX_GLOB_CHARS)]
     argv += ["--", "."]
+    max_bytes = ctx.output_max_tokens * 16  # also tells the kill at the cap from other kills below
     try:
         returncode, output, errors = await run_command_with_stderr(
             argv, cwd=ctx.repo_dir, env=child_env(ctx.home), timeout=TOOL_TIMEOUT_SEC,
-            max_bytes=ctx.output_max_tokens * 16, stderr_max_bytes=RG_STDERR_MAX_BYTES)
+            max_bytes=max_bytes, stderr_max_bytes=RG_STDERR_MAX_BYTES)
     except CommandFailed as e:
         raise ToolError(str(e)) from e
     lines = _search_lines(output)
-    # 0 = matches, 1 = none; a negative code is the kill at the output cap, so the matches are only cut short.
-    if returncode > 1:
+    # 0 = matches, 1 = none. A signal with stdout full is the kill at the output cap: the matches are only cut short.
+    capped = returncode < 0 and len(output) >= max_bytes
+    if returncode > 1 or (returncode < 0 and not capped):
         rejection = _rg_rejection(errors)
         if rejection and not lines:
             raise ToolError(f"rg rejected the arguments (Rust regex: no look-around, no backreferences, no \\n; "
@@ -133,13 +135,16 @@ async def code_search(ctx: ToolContext, args: dict) -> str:
 def _rg_rejection(stderr: bytes) -> str:
     """rg's complaint about the pattern or a glob, without its hints about flags the model cannot pass; '' if none.
 
-    A file-level error (``rg: ./path: ... (os error N)``) is not about the arguments, so it gives ''.
+    A file-level error (``rg: ./path: ... (os error N)``) is not about the arguments, so it gives ''. Only the start
+    of rg's own line is checked: a rejected pattern, echoed on an indented line, may contain "(os error", and a long
+    path can push the suffix past the stderr cap.
     """
     kept = []
-    for line in stderr.decode("utf-8", "replace").splitlines():
+    # Split on "\n" only, as rg does: splitlines() would also break an echoed pattern at "\r" or "\u2028".
+    for line in stderr.decode("utf-8", "replace").split("\n"):
         if line.startswith("Consider enabling"):  # --pcre2 / --multiline hints, and what follows them
             break
-        if line.startswith("rg: ./") or "(os error" in line:
+        if line.startswith(("rg: ./", "rg: .:")):  # rg names the path first; its argument errors never start so
             return ""
         kept.append(line)
     return "\n".join(kept).strip()

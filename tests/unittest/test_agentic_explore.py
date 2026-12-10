@@ -331,6 +331,8 @@ async def test_code_search_returns_the_regex_error_to_the_model(repo):
     ({"pattern": r"def foo\(\n"}, 'the literal "\\n" is not allowed in a regex'),
     ({"pattern": "x{99999999}"}, "compiled regex exceeds size limit"),
     ({"pattern": "line", "globs": ["src/["]}, "error parsing glob 'src/['"),
+    ({"pattern": "(os error"}, "unclosed group"),  # the quoted pattern is not a file error
+    ({"pattern": "(\rrg: ./x"}, "unclosed group"),  # rg breaks lines on \n only
 ])
 async def test_code_search_returns_every_argument_rejection_to_the_model(repo, args, expected):
     with pytest.raises(ToolError) as excinfo:
@@ -342,7 +344,8 @@ async def test_code_search_returns_every_argument_rejection_to_the_model(repo, a
 
 async def test_code_search_output_cap_kill_returns_matches_without_an_error_log(repo, monkeypatch):
     async def fake_run(argv, **kwargs):
-        return -9, (_rg_match("./src/a.py", 3) + "\n" + '{"type": "mat').encode(), b""
+        match = (_rg_match("./src/a.py", 3) + "\n").encode()
+        return -9, match + b" " * (kwargs["max_bytes"] - len(match)), b""  # killed at the cap
 
     warnings = []
     monkeypatch.setattr(tools.shutil, "which", lambda name: "/usr/bin/rg")
@@ -350,6 +353,25 @@ async def test_code_search_output_cap_kill_returns_matches_without_an_error_log(
     monkeypatch.setattr(tools, "get_logger", lambda: SimpleNamespace(warning=lambda *a, **k: warnings.append(a)))
     assert await tools.code_search(repo, {"pattern": "line"}) == "src/a.py:3: line 3"
     assert warnings == []
+
+
+async def test_code_search_rg_killed_before_the_cap_is_an_error(repo, monkeypatch):
+    async def fake_run(argv, **kwargs):
+        return -9, (_rg_match("./src/a.py", 3) + "\n").encode(), b""  # far below the output cap
+
+    warnings = []
+    monkeypatch.setattr(tools.shutil, "which", lambda name: "/usr/bin/rg")
+    monkeypatch.setattr(tools, "run_command_with_stderr", fake_run)
+    monkeypatch.setattr(tools, "get_logger", lambda: SimpleNamespace(warning=lambda *a, **k: warnings.append(a)))
+    assert await tools.code_search(repo, {"pattern": "line"}) == "src/a.py:3: line 3"
+    assert len(warnings) == 1
+    monkeypatch.setattr(tools, "run_command_with_stderr", lambda argv, **kwargs: _async((-9, b"", b"")))
+    with pytest.raises(ToolError, match="^search failed$"):
+        await tools.code_search(repo, {"pattern": "line"})
+
+
+async def _async(value):
+    return value
 
 
 def _rg_match(path: str, number: int) -> str:
@@ -370,6 +392,16 @@ async def test_code_search_keeps_matches_when_rg_also_reports_an_error(repo, mon
 async def test_code_search_fails_on_an_rg_error_without_matches(repo, monkeypatch):
     async def fake_run(argv, **kwargs):
         return 2, b"", b"rg: ./src: Permission denied (os error 13)\n"
+
+    monkeypatch.setattr(tools.shutil, "which", lambda name: "/usr/bin/rg")
+    monkeypatch.setattr(tools, "run_command_with_stderr", fake_run)
+    with pytest.raises(ToolError, match="^search failed$"):
+        await tools.code_search(repo, {"pattern": "line"})
+
+
+async def test_code_search_long_path_file_error_is_not_an_argument_rejection(repo, monkeypatch):
+    async def fake_run(argv, **kwargs):  # the 2 KB cap cuts off the '(os error 13)' suffix
+        return 2, b"", f"rg: ./{'d/' * 1100}x.py: Permission denied (os error 13)\n".encode()[:2048]
 
     monkeypatch.setattr(tools.shutil, "which", lambda name: "/usr/bin/rg")
     monkeypatch.setattr(tools, "run_command_with_stderr", fake_run)
@@ -444,8 +476,14 @@ async def test_loop_exhaustion_forces_one_tool_less_final_call(repo, max_iterati
     result = await explore(handler, "m", "s", "u", ToolRegistry.build(repo, ["read_file"]), budget,
                            final_turn_reserve_sec=0)
     assert result.notes == "final notes"
-    assert handler.calls[-1]["tools"] is None
-    assert handler.calls[-1]["messages"][-1]["content"] == BUDGET_REACHED_MESSAGE
+    final = handler.calls[-1]
+    assert final["tools"] is None
+    assert final["messages"][-1]["content"] == BUDGET_REACHED_MESSAGE
+    # Without tools in the request, Bedrock (and litellm in front of it) rejects tool calls in the history, so the
+    # final turn carries them as plain text.
+    assert all(m["role"] != "tool" and "tool_calls" not in m for m in final["messages"])
+    flattened = "\n".join(m["content"] or "" for m in final["messages"])
+    assert 'read_file({"path": "src/a.py"})' in flattened and "1| line 1" in flattened
 
 
 async def test_loop_without_time_for_a_tool_turn_makes_no_model_call(repo):
