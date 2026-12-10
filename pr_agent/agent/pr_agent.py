@@ -37,6 +37,7 @@ from pr_agent.git_providers.git_provider import IncompleteProviderPullRequestFil
 from pr_agent.git_providers.git_provider import IncompletePullRequestFilesError as _IncompletePullRequestFilesError
 from pr_agent.git_providers.utils import apply_repo_settings
 from pr_agent.log import get_logger
+from pr_agent.telemetry.llm_tracing import command_trace, mark_span_failed
 from pr_agent.telemetry.meter import get_ai_calls_counter, get_commands_counter, get_tokens_counter
 from pr_agent.telemetry.shutdown import flush_telemetry
 from pr_agent.telemetry.tracer import get_tracer
@@ -525,8 +526,17 @@ class PRAgent:
                 if action in _IMPROVE_ALIASES:
                     get_logger().warning(f"/{action} now runs /review")
                     command_kwargs["alias_notice"] = t("improve.alias_notice")
-                command = await self._create_command(command2class[action], pr_url, args=args, **command_kwargs)
-                result = await command.run()
+                with command_trace(action, pr_url, _git_provider) as llm_span:
+                    try:
+                        command = await self._create_command(
+                            command2class[action], pr_url, args=args, **command_kwargs
+                        )
+                        result = await command.run()
+                    except BaseException as e:
+                        mark_span_failed(llm_span, type(e).__name__)
+                        raise
+                    if command_failed() or (action == "add_docs" and result is False):
+                        mark_span_failed(llm_span, "command_execution_failed")
                 if action == "add_docs" and result is False:
                     span.set_status(StatusCode.ERROR)
                     span.set_attribute("error.type", "documentation_publication_failed")

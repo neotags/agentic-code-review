@@ -6,6 +6,7 @@ import time
 from dataclasses import dataclass, field
 
 from pr_agent.log import get_logger
+from pr_agent.telemetry.llm_tracing import trace_span
 
 BUDGET_REACHED_MESSAGE = "Budget reached. Write the notes now, from what you have gathered, without calling tools."
 
@@ -90,6 +91,26 @@ async def explore(handler, model: str, system: str, user: str, registry, budget:
 
     Raises when a model call fails (including the final one); the caller turns that into an empty context.
     """
+    with trace_span("agentic_review.explore", observation_type="agent", attributes={"gen_ai.request.model": model}) \
+            as span:
+        result = await _explore(handler, model, system, user, registry, budget, final_turn_reserve_sec)
+        if span is not None:
+            span.set_attribute("pr_agent.agentic.iterations", budget.iterations)
+            span.set_attribute("pr_agent.agentic.tool_calls", sum(result.tool_calls.values()))
+            span.set_attribute("gen_ai.usage.input_tokens", budget.prompt_tokens)
+            span.set_attribute("gen_ai.usage.output_tokens", budget.completion_tokens)
+        return result
+
+
+async def _dispatch(registry, call: dict, name: str) -> str:
+    # The name comes from the model: only a registered tool's name may become a span name.
+    name = name if name in (getattr(registry, "tools", None) or {}) else "unknown"
+    with trace_span(f"tool {name}", observation_type="tool", attributes={"gen_ai.tool.name": name}):
+        return await registry.dispatch(call)
+
+
+async def _explore(handler, model: str, system: str, user: str, registry, budget: Budget,
+                   final_turn_reserve_sec: float) -> ExploreResult:
     messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
     tool_counts: dict[str, int] = {}
     schemas = registry.schemas()
@@ -103,7 +124,7 @@ async def explore(handler, model: str, system: str, user: str, registry, budget:
         for call in response.tool_calls:  # sequential: tools share one checkout and are cheap
             name = (call.get("function") or {}).get("name") or "?"
             tool_counts[name] = tool_counts.get(name, 0) + 1
-            messages.append(_tool_message(call, await registry.dispatch(call)))
+            messages.append(_tool_message(call, await _dispatch(registry, call, name)))
     get_logger().info("agentic_review: explorer budget reached",
                       artifact={"iterations": budget.iterations, "tool_calls": json.dumps(tool_counts)})
     if not tool_counts:

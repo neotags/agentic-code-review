@@ -164,6 +164,7 @@ from pr_agent.algo.url_safety import with_safe_redirects
 from pr_agent.algo.utils import ReasoningEffort
 from pr_agent.config_loader import get_settings, get_verbosity_level, global_settings
 from pr_agent.log import get_logger
+from pr_agent.telemetry.llm_tracing import litellm_trace_metadata, llm_tracing_enabled
 
 
 def _message_logging_disabled(settings) -> bool:
@@ -628,6 +629,8 @@ class LiteLLMAIHandler(BaseAiHandler):
         # litellm callbacks attach full prompt and response content unless message logging is disabled.
         if _message_logging_disabled(settings):
             litellm.turn_off_message_logging = True
+        # [llm_tracing] registers its LiteLLM logger once per process; later handlers reuse it.
+        llm_tracing_enabled()
         # Keep LiteLLM request spans separate from pr-agent command spans when both OTEL layers are enabled.
         if self._litellm_otel_callback_enabled() and _as_bool_setting(
             settings.get("OTEL.IS_ENABLED", False), setting_name="OTEL.IS_ENABLED"
@@ -2897,7 +2900,7 @@ class LiteLLMAIHandler(BaseAiHandler):
 
         metadata = dict()
         callbacks = litellm.success_callback + litellm.failure_callback + litellm.service_callback
-        if "langfuse" in callbacks:
+        if "langfuse" in callbacks or "langfuse_otel" in callbacks:
             metadata.update({
                 "trace_name": command,
                 "tags": [git_provider, command, f'version:{get_version()}'],
@@ -3603,6 +3606,9 @@ class LiteLLMAIHandler(BaseAiHandler):
             get_settings().litellm.get("enable_callbacks", False), setting_name="LITELLM.ENABLE_CALLBACKS"
         ):
             kwargs = self.add_litellm_callbacks(kwargs)
+        trace_metadata = litellm_trace_metadata()
+        if trace_metadata:
+            kwargs["metadata"] = {**(kwargs.get("metadata") or {}), **trace_metadata}
 
         seed = self._configured_seed()
         if temperature > 0 and seed >= 0:

@@ -490,6 +490,66 @@ that flush may take:
 callback_timeout_seconds = 30 # default
 ```
 
+### LLM tracing to Langfuse or OpenObserve
+
+PR-Agent can export each command as one trace to [Langfuse](https://langfuse.com) or
+[OpenObserve](https://openobserve.ai), over OTLP/HTTP. A trace holds:
+
+- a root span named `pr_agent <command>` (for example `pr_agent review`), tagged with the command and git provider,
+  and with the PR URL as its session id;
+- one generation span per LLM call made through the default LiteLLM AI handler, with the model, token usage, cost,
+  latency and, unless `turn_off_message_logging` is set, the prompt and the response;
+- with [agentic review](../core-abilities/agentic_review.md), an `agentic_review.explore` span and a `tool <name>` span for each tool
+  the explorer calls.
+
+Langfuse groups a PR's commands into one session. In OpenObserve, the traces are in the configured stream.
+
+Set the backend in the deployment's `configuration.toml` (or with the `LLM_TRACING__BACKEND` environment variable).
+The `[llm_tracing]` section is host-only: a repository's `.pr_agent.toml` and comment arguments cannot change it.
+
+For Langfuse:
+
+```toml
+[llm_tracing]
+backend = "langfuse"
+langfuse_host = "https://cloud.langfuse.com" # or your self-hosted Langfuse URL
+```
+
+```
+LANGFUSE_PUBLIC_KEY=<public_key>
+LANGFUSE_SECRET_KEY=<secret_key>
+```
+
+For OpenObserve:
+
+```toml
+[llm_tracing]
+backend = "openobserve"
+openobserve_url = "https://openobserve.example.com"
+openobserve_org = "default"
+openobserve_stream = "default"
+```
+
+```
+OPENOBSERVE_USER=<user email or service account>
+OPENOBSERVE_PASSWORD=<password or ingestion token>
+```
+
+The credentials can also go in the `[llm_tracing]` section of `.secrets.toml` (`langfuse_public_key`,
+`langfuse_secret_key`, `openobserve_user`, `openobserve_password`). Traces are sent to
+`<langfuse_host>/api/public/otel/v1/traces` or `<openobserve_url>/api/<openobserve_org>/v1/traces`.
+Leave `langfuse_host`, `openobserve_org` and `openobserve_stream` empty to read them from the `LANGFUSE_HOST`,
+`OPENOBSERVE_ORG` and `OPENOBSERVE_STREAM` environment variables; without those, the defaults are
+`https://cloud.langfuse.com`, `default` and `default`.
+
+> **Traces carry the PR's content.** Each generation span includes the full prompt, which contains the diff, and
+> the model's response. Set `[litellm] turn_off_message_logging = true` to export only metadata such as the model,
+> tokens, cost and latency. Set `[llm_tracing] include_pr_url = false` to leave the PR URL out of the traces.
+
+`[llm_tracing]` sets up LiteLLM's tracing integration itself. Do not also list `langfuse_otel` or `otel` in
+`success_callback`/`failure_callback`, or each call is exported twice. Spans are flushed at the end of each request
+and before the CLI exits. A tracing failure is logged, and the command runs untraced.
+
 ## Built-in OpenTelemetry command telemetry
 
 PR-Agent can emit its own [OpenTelemetry](https://opentelemetry.io/) signals for utilization and adoption tracking. These cover the **command** layer — how often each command runs, on which git provider, whether it succeeded, and how many tokens it consumes — which no LLM-level integration can report, because many failures happen before any model call:
