@@ -429,6 +429,22 @@ Three `pr_code_suggestions` settings are honoured: `committable_code_suggestions
 /review --pr_code_suggestions.committable_code_suggestions=true
 ```
 
+### Team review rules (REVIEW.md)
+
+A `REVIEW.md` at the repository root, and in any subdirectory, tells the review what your team wants checked, ignored
+or rated. It is plain Markdown. A file applies to changed files under its own directory, and on a conflict the deeper
+file wins. A root-level `REVIEW.md` applies to the whole PR.
+
+Only the files on the path from the root to a changed file are read, so a PR touching `svc/a/x.py` loads `REVIEW.md`,
+`svc/REVIEW.md` and `svc/a/REVIEW.md`, and nothing else. They are always read from the repository's default branch, so
+a PR cannot add or edit the rules that review it (the review notes when a PR changes a rule file). The rules are also
+given to the agentic explorer, when it runs, so it gathers the facts they ask for.
+
+A rule file cannot change the output format or override the built-in instructions. `review_rules_files` lists the
+file names (`[]` or `review_rules_enabled = false` turns this off), `review_rules_max_lines` caps what one review call
+carries (the shallowest files are kept first), and `review_rules_max_files` caps how many paths are probed.
+Comment arguments cannot change these settings.
+
 ### Reviewing each commit separately
 
 :::tip

@@ -18,6 +18,7 @@ from pr_agent.algo.agentic.settings import AgenticSettings
 from pr_agent.algo.agentic.tools import CODEGRAPH_TOOLS, ToolContext, ToolRegistry
 from pr_agent.algo.agentic.workspace import get_agentic_run
 from pr_agent.algo.artifacts import prompt_boundary_markers
+from pr_agent.algo.review_rules import render_review_rules
 from pr_agent.algo.token_budget import clip_tokens
 from pr_agent.algo.types import EDIT_TYPE
 from pr_agent.config_loader import get_settings
@@ -92,6 +93,8 @@ def render_prompts(reviewer, files, settings: AgenticSettings, seed: str = "",
         "changed_files": _changed_files_text(files),
         "diff": _diff_text(files),
         "seed": seed,
+        "review_rules": render_review_rules(
+            getattr(reviewer, "_review_rules", None) or [], [file.filename for file in files]),
         "codegraph": codegraph,
         "index_tools": ", ".join(offered),
         "has_callers": "codegraph_callers" in offered,

@@ -92,6 +92,12 @@ from pr_agent.algo.review_json_output import (
     write_review_json_output,
 )
 from pr_agent.algo.review_merge import all_key_issues, chunk_hit_findings_limit, merge_review_chunks
+from pr_agent.algo.review_rules import (
+    changed_paths,
+    load_review_rules,
+    paths_in_diff,
+    render_review_rules,
+)
 from pr_agent.algo.run_details import (
     command_failed,
     get_run_details,
@@ -456,6 +462,7 @@ class PRReviewer:
             "artifact_context": get_artifact_context("pr_reviewer"),
             "skills_context": get_skills_context(),
             "repo_context": build_repo_context(self.git_provider),
+            "review_rules": "",
             "agent_context": "",
             "agent_context_begin": agent_context_begin,
             "agent_context_end": agent_context_end,
@@ -947,6 +954,11 @@ class PRReviewer:
             if diff_files is None or unconfirmed_empty_diff or (diff_files and filter_bad_extensions(diff_files)):
                 await extract_and_cache_pr_tickets(self.git_provider, self.vars)
             # Fail-open: returns "" when disabled or on any failure. Runs before diff_files is released.
+            # REVIEW.md rules for the touched directories, from the default branch. Rendered whole into the
+            # prompt vars so the diff packing reserves room for them; a chunk narrows them in _get_prediction.
+            self._review_rules = await load_review_rules(self.git_provider, diff_files)
+            self._review_rule_paths = changed_paths(diff_files) if self._review_rules else []
+            self.vars["review_rules"] = render_review_rules(self._review_rules, self._review_rule_paths)
             self.vars["agent_context"] = await build_agent_context(self, diff_files)
             # Do not retain uncached providers' prefetched contents during prediction.
             del diff_files
@@ -2052,6 +2064,10 @@ class PRReviewer:
         """
         variables = copy.deepcopy(self.vars)
         patches_diff = self.patches_diff if patches_diff is None else patches_diff
+        if variables.get("review_rules") and getattr(self, "_review_rules", None):
+            # A chunk carries only the rules whose directory holds one of its own files.
+            variables["review_rules"] = render_review_rules(
+                self._review_rules, paths_in_diff(self._review_rule_paths, patches_diff))
         budget = self._review_attempt_budget(model)
         variables["agent_context"] = self._fit_agent_context(model, budget, variables, patches_diff)
         fitted = budget.fit_prompt_variable(
