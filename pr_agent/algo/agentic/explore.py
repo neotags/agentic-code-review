@@ -81,7 +81,9 @@ def _diff_text(files) -> str:
 
 
 def render_prompts(reviewer, files, settings: AgenticSettings, seed: str = "",
-                   codegraph: bool = False) -> tuple[str, str]:
+                   codegraph: bool = False, index_tools: tuple[str, ...] | None = None) -> tuple[str, str]:
+    # The prompt names only the index tools that are registered; without a list, all of them count as offered.
+    offered = tuple(index_tools) if index_tools is not None else (CODEGRAPH_TOOLS if codegraph else ())
     prompts = get_settings().agentic_review_prompt
     reviewer_vars = getattr(reviewer, "vars", {}) or {}
     variables = {
@@ -91,6 +93,10 @@ def render_prompts(reviewer, files, settings: AgenticSettings, seed: str = "",
         "diff": _diff_text(files),
         "seed": seed,
         "codegraph": codegraph,
+        "index_tools": ", ".join(offered),
+        "has_callers": "codegraph_callers" in offered,
+        "has_impact": "codegraph_impact" in offered,
+        "has_explore": "codegraph_explore" in offered,
         # Roughly 1.3 tokens per word, leaving headroom under the context cap.
         "max_note_words": max(100, settings.context_max_tokens // 2),
     }
@@ -181,8 +187,10 @@ async def _explore(reviewer, run, files, settings: AgenticSettings, model: str, 
     if not registry.tools:
         raise RuntimeError("no explorer tool is available")
     seed = await dependents_seed(ctx, files) if index_ready else ""
+    stats.update({"seed_files": len(seed.splitlines()), "seed_chars": len(seed)})
     system, user = render_prompts(reviewer, files, settings, seed=seed,
-                                  codegraph=any(name in registry.tools for name in CODEGRAPH_TOOLS))
+                                  codegraph=any(name in registry.tools for name in CODEGRAPH_TOOLS),
+                                  index_tools=tuple(name for name in CODEGRAPH_TOOLS if name in registry.tools))
     budget = Budget(settings.max_iterations, settings.max_total_tokens, deadline)
     result = await explore(reviewer.ai_handler, model, system, user, registry, budget)
     stats.pop("failed_stage", None)

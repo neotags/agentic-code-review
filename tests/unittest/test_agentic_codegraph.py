@@ -288,8 +288,32 @@ async def test_real_codegraph_explore_end_to_end(ctx, monkeypatch):
     notes = await explore_module._explore(reviewer, run, _files("pkg/core.py"), load_settings(), "m",
                                           time.monotonic(), stats)
     assert stats["index"] == "ok" and "pkg/app.py:5" in notes
+    assert stats["seed_files"] >= 1 and stats["seed_chars"] > 0
     first = handler.calls[0]
     assert {tool["function"]["name"] for tool in first["tools"]} == {"read_file", "codegraph_callers"}
     assert "Indexed files that depend on each changed file" in first["messages"][1]["content"]
     assert "codegraph_callers" in first["messages"][0]["content"]  # the system prompt's index hint
+    assert "before any code_search" in first["messages"][0]["content"]
     assert "pkg/app.py:5" in handler.calls[1]["messages"][-1]["content"]
+
+
+@pytest.mark.parametrize("offered, present, absent", [
+    (("codegraph_explore",), ["codegraph_explore"], ["codegraph_callers", "codegraph_impact"]),
+    (("codegraph_callers",), ["codegraph_callers"], ["codegraph_explore", "codegraph_impact", "or codegraph_impact"]),
+    (("codegraph_impact",), ["codegraph_impact"], ["codegraph_callers", "codegraph_explore"]),
+    (("codegraph_callers", "codegraph_impact"), ["codegraph_callers", "(or codegraph_impact"], ["codegraph_explore"]),
+])
+def test_prompt_names_only_registered_index_tools(offered, present, absent):
+    reviewer = SimpleNamespace(vars={"title": "T", "description": ""})
+    system, _ = explore_module.render_prompts(reviewer, _files("pkg/core.py"), load_settings(), codegraph=True,
+                                              index_tools=offered)
+    for name in present:
+        assert name in system
+    for name in absent:
+        assert name not in system
+
+
+def test_prompt_without_index_tools_has_no_codegraph_text():
+    reviewer = SimpleNamespace(vars={"title": "T", "description": ""})
+    system, _ = explore_module.render_prompts(reviewer, _files("pkg/core.py"), load_settings())
+    assert "codegraph" not in system
