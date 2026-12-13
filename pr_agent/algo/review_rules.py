@@ -22,9 +22,10 @@ DEFAULT_MAX_LINES = 300
 DEFAULT_MAX_FILES = 30
 # Each candidate is one provider API call, and a repository's .pr_agent.toml may set the cap.
 HARD_MAX_FILES = 50
-FETCH_CONCURRENCY = 8
 # A rule file larger than this is cut before rendering; REVIEW.md is guidance, not a document store.
 MAX_FILE_CHARS = 64 * 1024
+# Lines alone do not bound the prompt: a few very long lines would pass the line cap.
+MAX_TOTAL_CHARS = 40_000
 DIFF_FILE_LABEL = "## File: "
 INTRO = (
     "Team review rules written by the repository maintainers (REVIEW.md, read from the default branch). Apply each "
@@ -65,17 +66,20 @@ def _normalize(path: str) -> str | None:
     path = posixpath.normpath((path or "").strip().lstrip("/"))
     if path in ("", ".") or path.startswith("../") or path == "..":
         return None
+    # A control character (a newline in a file name, say) never occurs in a path a team names a rule file after.
+    if any(ord(char) < 32 or ord(char) == 127 for char in path):
+        return None
     return path
 
 
 def changed_paths(diff_files) -> list[str]:
-    """Current and previous paths of every changed file, deduplicated, in diff order."""
+    """Current path of every changed file (a rename counts under its new path), deduplicated, in diff order."""
     paths = []
     for file in diff_files or ():
-        for name in (getattr(file, "filename", None), getattr(file, "old_filename", None)):
-            normalized = _normalize(name) if isinstance(name, str) else None
-            if normalized:
-                paths.append(normalized)
+        name = getattr(file, "filename", None)
+        normalized = _normalize(name) if isinstance(name, str) else None
+        if normalized:
+            paths.append(normalized)
     return list(dict.fromkeys(paths))
 
 
@@ -90,7 +94,8 @@ def candidate_paths(paths: list[str], names: tuple[str, ...], max_files: int) ->
     ordered = sorted(directories, key=lambda d: (d.count("/") + 1 if d else 0, d))
     candidates = [posixpath.join(directory, name) for directory in ordered for name in names]
     if len(candidates) > max_files:
-        get_logger().info(f"review_rules: probing {max_files} of {len(candidates)} candidate files")
+        get_logger().warning(
+            f"review_rules: probing {max_files} of {len(candidates)} candidate files; deeper directories are skipped")
     return candidates[:max_files]
 
 
@@ -105,6 +110,34 @@ def is_enabled() -> bool:
     )
 
 
+def _path_cache(git_provider) -> dict:
+    cache = getattr(git_provider, "_review_rules_cache", None)
+    if cache is None:
+        cache = {}
+        try:
+            git_provider._review_rules_cache = cache
+        except Exception:  # a provider that refuses attributes just goes uncached
+            pass
+    return cache
+
+
+_FAILED = object()
+
+
+async def _fetch(git_provider, path: str) -> ReviewRule | None | object:
+    try:
+        content = await asyncio.to_thread(git_provider.get_repo_file_content, path, True)
+    except Exception as e:
+        # Providers return "" for a missing file, so a raise is a real failure (auth, rate limit, 5xx).
+        get_logger().warning(f"review_rules: could not read {path}, its rules are not applied: {type(e).__name__}")
+        return _FAILED
+    if isinstance(content, bytes):
+        content = content.decode("utf-8", errors="replace")
+    if not isinstance(content, str) or not content.strip():
+        return None
+    return ReviewRule(path, posixpath.dirname(path), content[:MAX_FILE_CHARS])
+
+
 async def load_review_rules(git_provider, diff_files) -> list[ReviewRule]:
     """Fetch the rule files that apply to the changed files. Fail-open: any problem yields fewer or no rules."""
     try:
@@ -117,22 +150,19 @@ async def load_review_rules(git_provider, diff_files) -> list[ReviewRule]:
         max_files = _as_count(
             get_settings().config.get("review_rules_max_files", DEFAULT_MAX_FILES), DEFAULT_MAX_FILES, HARD_MAX_FILES)
         candidates = candidate_paths(paths, names, max_files)
-        semaphore = asyncio.Semaphore(FETCH_CONCURRENCY)
-
-        async def fetch(path: str) -> ReviewRule | None:
-            async with semaphore:
-                try:
-                    content = await asyncio.to_thread(git_provider.get_repo_file_content, path, True)
-                except Exception as e:  # a missing file is the normal case on most providers
-                    get_logger().debug(f"review_rules: {path} not read: {type(e).__name__}")
-                    return None
-            if isinstance(content, bytes):
-                content = content.decode("utf-8", errors="replace")
-            if not isinstance(content, str) or not content.strip():
-                return None
-            return ReviewRule(path, posixpath.dirname(path), content[:MAX_FILE_CHARS])
-
-        rules = [rule for rule in await asyncio.gather(*(fetch(path) for path in candidates)) if rule]
+        # One provider instance serves the whole request and not every provider client is thread-safe, so the
+        # reads run one at a time (off the event loop). Results are cached per path: per-commit review loads
+        # rules once per commit; a missing file is cached as None, a failed read is not cached.
+        cache = _path_cache(git_provider)
+        rules = []
+        for path in candidates:
+            if path not in cache:
+                result = await _fetch(git_provider, path)
+                if result is _FAILED:  # not cached: a later commit may succeed
+                    continue
+                cache[path] = result
+            if cache[path] is not None:
+                rules.append(cache[path])
         get_logger().info("review_rules: loaded", artifact={"candidates": len(candidates), "found": len(rules)})
         return rules
     except Exception:
@@ -162,13 +192,20 @@ def render_review_rules(rules: list[ReviewRule], paths: list[str], max_lines: in
         return ""
     parts = [INTRO, "<review_rules>"]
     omitted = []
+    chars_left = MAX_TOTAL_CHARS
     for index, rule in enumerate(selected):
         # Reserve the file header and footer lines, the closing tag and a possible omission note.
         available = max_lines - len(parts) - 7
         if available < 1:
             omitted = selected[index:]
             break
-        lines, truncated = _split_instruction_lines(rule.content, available)
+        if chars_left <= 0:
+            omitted = selected[index:]
+            break
+        content = rule.content[:chars_left]
+        lines, truncated = _split_instruction_lines(content, available)
+        truncated = truncated or len(content) < len(rule.content)
+        chars_left -= len(content)
         if truncated:
             lines[-1:] = ["...(truncated)..."] if lines else []
         fence = _get_markdown_fence("\n".join(lines))
@@ -184,7 +221,8 @@ def render_review_rules(rules: list[ReviewRule], paths: list[str], max_lines: in
         get_logger().info(f"review_rules: omitted {len(omitted)} file(s) for size: {names}")
     parts.append("</review_rules>")
     base_names = set(rule_file_names())
-    edited = [path for path in paths if posixpath.basename(path) in base_names]
+    edited = sum(1 for path in paths if posixpath.basename(path) in base_names)
     if edited:
-        parts.append(f"Note: this PR changes {', '.join(edited)}; the rules above are the default-branch versions.")
+        # A fixed sentence: the changed paths are PR-author text and must not reach the prompt outside a data block.
+        parts.append(f"Note: this PR changes {edited} rule file(s); the rules above are the default-branch versions.")
     return "\n".join(parts)
