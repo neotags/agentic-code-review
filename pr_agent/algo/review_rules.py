@@ -6,6 +6,7 @@ branch: a PR cannot add or edit the rules that review it. A rule file applies to
 """
 
 import asyncio
+import functools
 import posixpath
 from dataclasses import dataclass
 from html import escape
@@ -126,7 +127,8 @@ _FAILED = object()
 
 async def _fetch(git_provider, path: str) -> ReviewRule | None | object:
     try:
-        content = await asyncio.to_thread(git_provider.get_repo_file_content, path, True)
+        content = await asyncio.to_thread(
+            functools.partial(git_provider.get_repo_file_content, path, from_default_branch=True))
     except Exception as e:
         # Providers return "" for a missing file, so a raise is a real failure (auth, rate limit, 5xx).
         get_logger().warning(f"review_rules: could not read {path}, its rules are not applied: {type(e).__name__}")

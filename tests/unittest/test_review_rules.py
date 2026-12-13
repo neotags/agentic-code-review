@@ -49,7 +49,7 @@ async def test_load_reads_default_branch_and_skips_missing():
     provider = FakeProvider({"REVIEW.md": "root rule", "svc/REVIEW.md": "svc rule", "unrelated/REVIEW.md": "no"})
     rules = await load_review_rules(provider, _files("svc/a/x.py"))
     assert [r.path for r in rules] == ["REVIEW.md", "svc/REVIEW.md"]
-    assert all(from_default for _, from_default in provider.calls)
+    assert provider.calls and all(from_default is True for _, from_default in provider.calls)
     assert "unrelated/REVIEW.md" not in [p for p, _ in provider.calls]
 
 
@@ -172,3 +172,26 @@ def test_render_caps_total_characters():
     text = render_review_rules(rules, ["svc/a.py"], 300)
     assert len(text) < review_rules.MAX_TOTAL_CHARS + 2_000
     assert "svc/REVIEW.md" in text and "(not shown" in text
+
+
+def test_every_real_provider_keeps_the_default_branch_signature():
+    """load_review_rules passes from_default_branch=True by keyword; every override must accept it, synchronously."""
+    import importlib
+    import inspect
+    import pkgutil
+
+    import pr_agent.git_providers as providers
+
+    for module in pkgutil.iter_modules(providers.__path__):
+        try:
+            importlib.import_module(f"pr_agent.git_providers.{module.name}")
+        except ImportError:
+            continue
+    overriding = [cls for cls in GitProvider.__subclasses__()
+                  if "get_repo_file_content" in vars(cls)]
+    assert len(overriding) >= 5
+    for cls in overriding:
+        method = vars(cls)["get_repo_file_content"]
+        assert not inspect.iscoroutinefunction(method), cls.__name__
+        parameters = list(inspect.signature(method).parameters)
+        assert parameters[:3] == ["self", "file_path", "from_default_branch"], cls.__name__
