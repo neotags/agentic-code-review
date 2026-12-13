@@ -181,6 +181,7 @@ async def _explore(reviewer, run, files, settings: AgenticSettings, model: str, 
     if not registry.tools:
         raise RuntimeError("no explorer tool is available")
     seed = await dependents_seed(ctx, files) if index_ready else ""
+    stats.update({"seed_files": len(seed.splitlines()), "seed_chars": len(seed)})
     system, user = render_prompts(reviewer, files, settings, seed=seed,
                                   codegraph=any(name in registry.tools for name in CODEGRAPH_TOOLS))
     budget = Budget(settings.max_iterations, settings.max_total_tokens, deadline)

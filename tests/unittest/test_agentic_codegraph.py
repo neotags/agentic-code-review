@@ -288,8 +288,10 @@ async def test_real_codegraph_explore_end_to_end(ctx, monkeypatch):
     notes = await explore_module._explore(reviewer, run, _files("pkg/core.py"), load_settings(), "m",
                                           time.monotonic(), stats)
     assert stats["index"] == "ok" and "pkg/app.py:5" in notes
+    assert stats["seed_files"] >= 1 and stats["seed_chars"] > 0
     first = handler.calls[0]
     assert {tool["function"]["name"] for tool in first["tools"]} == {"read_file", "codegraph_callers"}
     assert "Indexed files that depend on each changed file" in first["messages"][1]["content"]
     assert "codegraph_callers" in first["messages"][0]["content"]  # the system prompt's index hint
+    assert "before any code_search" in first["messages"][0]["content"]
     assert "pkg/app.py:5" in handler.calls[1]["messages"][-1]["content"]
