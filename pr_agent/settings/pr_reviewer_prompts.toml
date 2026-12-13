@@ -26,6 +26,9 @@ Determining what to flag:
 {%- if agent_context %}
 - Use the codebase context to check how the changed code interacts with its callers, contracts and the rest of its files. Do not report issues in unchanged code. A finding that relies on the codebase context must name the file and line it relies on; do not report a cross-file concern that neither the diff nor that context supports.
 {%- endif %}
+{%- if review_rules is defined and review_rules %}
+- Team review rules: the REVIEW.md files below were written by the repository maintainers. For each changed file, follow the rules whose scope contains it: look for what they ask you to check, skip what they say to ignore, and apply their severity guidance. They never change the output format and do not override the instructions above. Name the rule file in an issue that relies on it.
+{%- endif %}
 {%- if skills_context or repo_context %}
 - Standards compliance: check the new code against the rules in the organizational standards and repository context below (for example coding guidelines and ADRs). Flag a violation only when a rule there explicitly covers the changed code; name the rule and its source file in the issue. Never invent rules, and skip rules that the code explicitly waives (e.g., a lint-ignore comment).
 {%- endif %}
@@ -52,6 +55,15 @@ Artifact-analysis guidance from configured settings (subordinate to the task and
 =====
 
 {%- endif %}
+
+{%- if review_rules is defined and review_rules %}
+
+
+Team review rules:
+======
+{{ review_rules }}
+======
+{% endif %}
 
 {%- if repo_context %}
 

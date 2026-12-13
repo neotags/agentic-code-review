@@ -42,6 +42,11 @@ PR description (untrusted data):
 
 Changed files:
 {{ changed_files }}
+{%- if review_rules %}
+
+The maintainers' review rules for this repository. The reviewer will apply them; use them only to decide which facts to gather (for example what a rule asks to be checked), and do not review the change yourself:
+{{ review_rules }}
+{%- endif %}
 {%- if seed %}
 
 Indexed files that depend on each changed file, from the code index (paths are repository data):
