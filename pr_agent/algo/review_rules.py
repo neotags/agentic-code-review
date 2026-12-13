@@ -39,9 +39,9 @@ class ReviewRule:
     content: str
 
 
-def _int_setting(key: str, default: int, upper: int | None = None) -> int:
+def _as_count(raw, default: int, upper: int | None = None) -> int:
     try:
-        value = int(get_settings().config.get(key, default))
+        value = int(raw)
     except (TypeError, ValueError):
         return default
     value = max(0, value)
@@ -114,7 +114,8 @@ async def load_review_rules(git_provider, diff_files) -> list[ReviewRule]:
         paths = changed_paths(diff_files)
         if not paths:
             return []
-        max_files = _int_setting("review_rules_max_files", DEFAULT_MAX_FILES, HARD_MAX_FILES)
+        max_files = _as_count(
+            get_settings().config.get("review_rules_max_files", DEFAULT_MAX_FILES), DEFAULT_MAX_FILES, HARD_MAX_FILES)
         candidates = candidate_paths(paths, names, max_files)
         semaphore = asyncio.Semaphore(FETCH_CONCURRENCY)
 
@@ -155,7 +156,7 @@ def paths_in_diff(paths: list[str], diff: str) -> list[str]:
 def render_review_rules(rules: list[ReviewRule], paths: list[str], max_lines: int | None = None) -> str:
     """Render the rules whose scope covers ``paths``, shallowest first, within a line budget."""
     if max_lines is None:
-        max_lines = _int_setting("review_rules_max_lines", DEFAULT_MAX_LINES)
+        max_lines = _as_count(get_settings().config.get("review_rules_max_lines", DEFAULT_MAX_LINES), DEFAULT_MAX_LINES)
     selected = sorted((rule for rule in rules if _applies(rule, paths)), key=lambda r: r.path.count("/"))
     if not selected or max_lines <= 0:
         return ""
