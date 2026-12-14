@@ -6,6 +6,8 @@ import re
 # Bounded quantifiers keep this linear on long, PR-author-influenced notes. The path needs no extension, so
 # `Makefile:40` is checked too; bare words such as the `10` of `10:30` are told apart in ``_is_citation``.
 _CITATION = re.compile(r"(?<![\w./-])([\w.][\w./-]{0,299}):(\d{1,7})(?:-(\d{1,7}))?")
+# `[source: jira_issue AIC-123]`: a fact taken from a host-defined CLI tool, checked against what that tool returned.
+_SOURCE = re.compile(r"\[source:\s{0,4}([a-z][a-z0-9_]{0,39})\s{1,4}([^\]\n]{1,200})\]")
 _BULLET = re.compile(r"\s{0,8}(?:[-*+]|\d{1,3}[.)])\s")
 _READ_LIMIT = 8 * 1024 * 1024
 
@@ -41,17 +43,33 @@ def _is_citation(path: str, repo_dir: str) -> bool:
     return _resolve(repo_dir, path) is not None
 
 
-def verify_citations(notes: str, repo_dir: str) -> tuple[str, int]:
+def _seen(ident: str, outputs) -> bool:
+    """Whether ``ident`` appears as a whole token in one of the tool outputs (``AIC-7`` is not found in ``AIC-70``)."""
+    if not ident:
+        return False
+    pattern = re.compile(rf"(?<![\w-]){re.escape(ident)}(?![\w-])")
+    return any(pattern.search(text) for text in outputs)
+
+
+def verify_citations(notes: str, repo_dir: str, sources: dict | None = None) -> tuple[str, int]:
     """Drop note lines citing a ``path:line`` that does not exist in the clone, and bullets that cite nothing.
 
     Returns ``(notes, dropped)``. Headings, blank lines and other non-bullet lines are kept as they are. This
     proves a location exists, not that the claim is true; the review prompt still says to verify.
+
+    ``sources`` maps an external tool name to the outputs it returned in this run: a ``[source: tool id]`` citation
+    holds only when ``id`` appears in one of them as a whole token. Arguments do not count: the model wrote them.
     """
+    sources = sources or {}
     cache: dict = {}
     kept, dropped = [], 0
     for line in notes.splitlines():
-        citations = [match for match in _CITATION.findall(line) if _is_citation(match[0], repo_dir)]
-        valid = bool(citations) or not _BULLET.match(line)
+        cited = _SOURCE.findall(line)
+        # `[source: tool AIC-1, AIC-2]` cites two ids; each must have been seen.
+        sources_ok = all(_seen(one, sources.get(tool, ())) for tool, ident in cited
+                         for one in (part.strip() for part in ident.split(",")) if one)
+        citations = [match for match in _CITATION.findall(_SOURCE.sub("", line)) if _is_citation(match[0], repo_dir)]
+        valid = sources_ok and (bool(citations) or bool(cited) or not _BULLET.match(line))
         for path, start, end in citations:
             count = _line_count(repo_dir, path, cache)
             last = int(end or start)

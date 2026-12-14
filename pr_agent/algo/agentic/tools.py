@@ -12,6 +12,7 @@ import os
 import shutil
 from dataclasses import dataclass, field
 
+from pr_agent.algo.agentic.cli_tools import make_handler, resolve_binary
 from pr_agent.algo.agentic.sandbox import CommandFailed, child_env, git_env, run_command, run_command_with_stderr
 from pr_agent.algo.token_budget import clip_tokens
 from pr_agent.log import get_logger
@@ -84,6 +85,7 @@ class Tool:
     handler: object
     required_binary: str | None = None
     requires_index: bool = False  # offered only when the codegraph index of the clone was built
+    external: bool = False  # a host-defined CLI tool: its output may be cited as `[source: <name> <id>]`
 
     def schema(self) -> dict:
         return {"type": "function",
@@ -309,9 +311,11 @@ class ToolRegistry:
     ctx: ToolContext
     tools: dict = field(default_factory=dict)
     log: list = field(default_factory=list)  # audit: tool name, argument keys, result size
+    sources: dict = field(default_factory=dict)  # external tool name -> outputs it has returned
 
     @classmethod
-    def build(cls, ctx: ToolContext, enabled, index_ready: bool = False) -> ToolRegistry:
+    def build(cls, ctx: ToolContext, enabled, index_ready: bool = False, cli_tools=(),
+              extra_path: tuple[str, ...] = ()) -> ToolRegistry:
         registry = cls(ctx)
         for tool in ALL_TOOLS:
             if tool.name not in enabled or (tool.requires_index and not index_ready):
@@ -320,6 +324,15 @@ class ToolRegistry:
                 get_logger().info(f"agentic_review: {tool.required_binary} not found, {tool.name} disabled")
                 continue
             registry.tools[tool.name] = tool
+        for spec in cli_tools:
+            binary = resolve_binary(spec, extra_path)
+            if binary is None:
+                get_logger().info(f"agentic_review: {spec.argv[0]} not found, {spec.name} disabled")
+                continue
+            parameters = {"type": "object", "required": list(spec.params), "properties": {
+                name: {"type": "string", "description": param.description} for name, param in spec.params.items()}}
+            registry.tools[spec.name] = Tool(spec.name, spec.description, parameters,
+                                             make_handler(spec, binary, extra_path, ToolError), external=True)
         return registry
 
     def schemas(self) -> list[dict]:
@@ -343,6 +356,9 @@ class ToolRegistry:
         try:
             result = await tool.handler(self.ctx, args)
             entry["ok"] = True
+            if tool.external:
+                result = clip_tokens(result, self.ctx.output_max_tokens)
+                self.sources.setdefault(name, []).append(result)
         except ToolError as e:
             result = f"Error: {e}"
         except Exception as e:
