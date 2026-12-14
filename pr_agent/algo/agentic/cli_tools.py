@@ -14,6 +14,7 @@ import tomllib
 from dataclasses import dataclass, field
 
 from pr_agent.algo.agentic.sandbox import _SSL_PASSTHROUGH, CommandFailed, child_env, run_command_with_stderr
+from pr_agent.algo.user_regex import USER_REGEX_TIMEOUT_SECONDS, compile_user_regex
 from pr_agent.log import get_logger
 
 TOOL_NAME = re.compile(r"[a-z][a-z0-9_]{0,39}")
@@ -35,7 +36,7 @@ class CliToolConfigError(ValueError):
 @dataclass(frozen=True)
 class ParamSpec:
     description: str = ""
-    pattern: re.Pattern | None = None  # the value must fully match it
+    pattern: object | None = None  # compiled by compile_user_regex; the value must fully match it, within a timeout
     max_chars: int = DEFAULT_PARAM_MAX_CHARS
 
 
@@ -85,7 +86,7 @@ def _parse_param(name: str, raw) -> ParamSpec:
         raise CliToolConfigError(f"parameter {name}: max_chars must be an integer in 1..{MAX_PARAM_CHARS}")
     pattern = raw.get("pattern")
     try:
-        compiled = re.compile(pattern) if pattern else None
+        compiled = compile_user_regex(pattern) if pattern else None
     except (re.error, TypeError) as e:
         raise CliToolConfigError(f"parameter {name}: invalid pattern") from e
     return ParamSpec(description=str(raw.get("description") or ""), pattern=compiled, max_chars=max_chars)
@@ -164,7 +165,11 @@ def _argv(spec: CliToolSpec, binary: str, args: dict, tool_error) -> list[str]:
         value = value.strip()
         if len(value) > param.max_chars:
             raise tool_error(f"{name} is longer than {param.max_chars} characters")
-        if param.pattern is not None and not param.pattern.fullmatch(value):
+        try:
+            matched = param.pattern is None or param.pattern.fullmatch(value, timeout=USER_REGEX_TIMEOUT_SECONDS)
+        except TimeoutError:
+            matched = False  # a backtracking pattern must not stall the event loop; the value counts as not matching
+        if not matched:
             hint = f": {param.description}" if param.description else ""
             raise tool_error(f"{name} is not an accepted value{hint}")
         values[name] = value
@@ -186,22 +191,22 @@ def tool_environment(spec: CliToolSpec, home: str, extra_path: tuple[str, ...]) 
     return env
 
 
-def make_handler(spec: CliToolSpec, binary: str, extra_path: tuple[str, ...]):
-    from pr_agent.algo.agentic.tools import ToolError
+def make_handler(spec: CliToolSpec, binary: str, extra_path: tuple[str, ...], tool_error):
+    """Build the tool handler; tool_error is tools.py's ToolError, passed in to avoid an import cycle."""
 
     async def handler(ctx, args: dict) -> str:
-        argv = _argv(spec, binary, args, ToolError)
+        argv = _argv(spec, binary, args, tool_error)
         try:
             returncode, output, stderr = await run_command_with_stderr(
                 argv, cwd=ctx.home, env=tool_environment(spec, ctx.home, extra_path), timeout=spec.timeout_sec,
                 max_bytes=ctx.output_max_tokens * 16, stderr_max_bytes=STDERR_MAX_BYTES)
         except CommandFailed as e:
-            raise ToolError(str(e)) from e
+            raise tool_error(str(e)) from e
         # A signal with stdout full is the kill at the output cap: the output is only cut short, not a failure.
         capped = returncode < 0 and len(output) >= ctx.output_max_tokens * 16
         if returncode != 0 and not capped:
             detail = stderr.decode("utf-8", errors="replace").strip()
-            raise ToolError(f"{spec.name} exited with status {returncode}" + (f": {detail}" if detail else ""))
+            raise tool_error(f"{spec.name} exited with status {returncode}" + (f": {detail}" if detail else ""))
         return output.decode("utf-8", errors="replace").strip() or "No results."
 
     return handler

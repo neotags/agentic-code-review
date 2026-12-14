@@ -3,6 +3,7 @@
 import dataclasses
 import json
 import stat
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -164,3 +165,21 @@ def test_prompt_names_external_tools_and_the_requirements_section_only_when_offe
     assert "[source: <tool> <id>]" in system
     system, _ = explore_module.render_prompts(reviewer, files, load_settings())
     assert "External context tools" not in system and "Requirements and domain context" not in system
+
+
+async def test_a_backtracking_host_pattern_cannot_stall_the_event_loop(tmp_path):
+    _script(tmp_path, "fakejira", "echo ok\n")
+    spec = parse_cli_tool("t", {"description": "d", "argv": ["fakejira", "{key}"],
+                                "params": {"key": {"pattern": r"(\w+-)+\d*$", "max_chars": 400}}})
+    registry = ToolRegistry.build(ToolContext(str(tmp_path), str(tmp_path), 3000), (), cli_tools=[spec],
+                                  extra_path=(str(tmp_path),))
+    started = time.monotonic()
+    out = await registry.dispatch(_call("t", key="a" * 300 + "!"))
+    assert out.startswith("Error:") and "not an accepted value" in out
+    assert time.monotonic() - started < 2
+    assert (await registry.dispatch(_call("t", key="AIC-7"))).strip() == "ok"
+
+
+def test_an_oversized_host_pattern_rejects_the_tool():
+    with pytest.raises(CliToolConfigError, match="invalid pattern"):
+        parse_cli_tool("t", {"description": "d", "argv": ["x", "{k}"], "params": {"k": {"pattern": "a" * 2000}}})

@@ -332,7 +332,7 @@ class ToolRegistry:
             parameters = {"type": "object", "required": list(spec.params), "properties": {
                 name: {"type": "string", "description": param.description} for name, param in spec.params.items()}}
             registry.tools[spec.name] = Tool(spec.name, spec.description, parameters,
-                                             make_handler(spec, binary, extra_path), external=True)
+                                             make_handler(spec, binary, extra_path, ToolError), external=True)
         return registry
 
     def schemas(self) -> list[dict]:
