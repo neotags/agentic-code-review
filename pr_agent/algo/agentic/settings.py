@@ -3,6 +3,7 @@
 import json
 from dataclasses import dataclass
 
+from pr_agent.algo.agentic.cli_tools import load_cli_tool_specs
 from pr_agent.config_loader import get_settings
 
 PRODUCER_CHANGED_FILES = "changed_files"
@@ -59,6 +60,8 @@ class AgenticSettings:
     tools_enabled: tuple[str, ...]
     allow_fork_prs: bool
     allowed_author_associations: tuple[str, ...]
+    cli_tools: tuple = ()
+    extra_path: tuple[str, ...] = ()
 
 
 def load_settings() -> AgenticSettings:
@@ -72,6 +75,9 @@ def load_settings() -> AgenticSettings:
                            _positive_int(settings.agentic_review.get("max_total_tokens_cap"), 250000))
     max_wall_clock_sec = min(_positive_int(settings.agentic_review.get("max_wall_clock_sec"), 180),
                              _positive_int(settings.agentic_review.get("max_wall_clock_sec_cap"), 200))
+    agentic = settings.agentic_review
+    cli_tools = load_cli_tool_specs(agentic.get("cli_tools"), str(agentic.get("cli_tools_file") or "").strip(),
+                                    set(EXPLORER_TOOLS))
     return AgenticSettings(
         producer=str(settings.agentic_review.get("producer") or PRODUCER_CHANGED_FILES).strip().lower(),
         model=str(settings.agentic_review.get("model") or "").strip(),
@@ -89,4 +95,6 @@ def load_settings() -> AgenticSettings:
         tools_enabled=tuple(tool for tool in enabled_tools if tool in EXPLORER_TOOLS),
         allow_fork_prs=_bool(settings.agentic_review.get("allow_fork_prs"), "allow_fork_prs"),
         allowed_author_associations=tuple(item.upper() for item in associations),
+        cli_tools=cli_tools,
+        extra_path=_string_list(agentic.get("extra_path"), ()),
     )

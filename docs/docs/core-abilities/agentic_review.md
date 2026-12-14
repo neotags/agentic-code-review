@@ -74,6 +74,45 @@ for every commit.
 missing is not offered. The checkout and the model calls
 add latency before the review call, and the review still has to finish within the server's worker timeout.
 
+### External context tools (Jira, knowledge base)
+
+The host can give the explorer read-only CLI commands, for example a Jira CLI to read the ticket behind a PR or a
+knowledge-base CLI to look up domain knowledge and design decisions. Each tool is a fixed command template; the
+model only fills in validated parameters. Define them in `agentic_review.cli_tools` or in a TOML file named by
+`cli_tools_file` (for example a mounted ConfigMap). A repository's `.pr_agent.toml` and `REVIEW.md` cannot define or
+grant tools.
+
+```toml
+[jira_issue]
+description = "Fetch a Jira issue (summary, description, acceptance criteria) by key"
+argv = ["jira", "issue", "view", "{key}", "--plain"]
+params = { key = { pattern = '^(AIC|SRE)-\d+$', description = "Jira issue key, for example AIC-123" } }
+env = ["JIRA_API_TOKEN"]                         # pod variables passed to this command only
+env_static = { JIRA_CONFIG_FILE = "/etc/agentic/jira.yml" }
+timeout_sec = 20
+
+[kb_search]
+description = "Search the internal knowledge base for domain knowledge and design decisions"
+argv = ["onyx-cli", "search", "--", "{query}"]
+params = { query = { max_chars = 300 } }
+env = ["ONYX_API_KEY"]
+```
+
+- **No shell, no flags from the model.** The command runs from `argv` with each `{param}` substituted as its own
+  element. A value must match `pattern` (a full match, so the pattern can limit which Jira projects are readable),
+  fit `max_chars`, and, as a whole element, not start with `-`.
+- **Scrubbed environment.** The command runs in the run's scratch directory, not the clone, with only the variables
+  in `env` and `env_static`, plus `PATH` and the CA bundle. `extra_path` lists directories searched first for the
+  command, for example binaries copied in by an initContainer. A tool whose command is missing is not offered.
+- **Same gates and limits** as the built-in tools: only for PRs that pass the author and fork policy, output cut at
+  `tool_output_max_tokens`, and every call is audit-logged by tool name and argument names.
+- **Citations.** A fact from one of these tools is cited as `[source: <tool> <id>]`. The note is kept only if `<id>`
+  appeared in that tool's arguments or output during the run; otherwise it is dropped like a bad `path:line`.
+- **Using them per project.** The maintainers' `REVIEW.md` rules reach the explorer, so a repository can say when to
+  use a tool, for example "if the MR mentions a Jira key, read it with `jira_issue` and check the change against its
+  acceptance criteria". Give the tools read-only credentials: tool output is untrusted data and a crafted PR may try
+  to steer which items the explorer reads.
+
 ### Docker images
 
 The `github_app` and `gitlab_webhook` targets of `docker/Dockerfile` include

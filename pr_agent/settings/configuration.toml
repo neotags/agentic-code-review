@@ -199,6 +199,9 @@ max_total_tokens_cap = 250000 # Host-only ceiling for max_total_tokens
 max_wall_clock_sec_cap = 200 # Host-only ceiling for max_wall_clock_sec; the gunicorn worker timeout is 240 s
 allow_fork_prs = false # Host-only; let fork PRs run the explorer (otherwise they get "changed_files")
 allowed_author_associations = ["OWNER", "MEMBER", "COLLABORATOR"] # Host-only; PR author associations that may run the explorer; "*" allows all
+cli_tools = {} # Host-only; named read-only CLI commands (Jira, knowledge base) offered to the explorer; see the agentic review docs
+cli_tools_file = "" # Host-only; path of a TOML file with the same tables as cli_tools, for example a mounted ConfigMap; empty = none
+extra_path = [] # Host-only; directories searched first for cli_tools commands, for example mounted binaries
 
 [pr_reviewer] # /review #
 # enable/disable features

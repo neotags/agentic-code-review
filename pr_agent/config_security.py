@@ -51,6 +51,7 @@ REPO_HOST_ONLY_KEYS_BY_SECTION = {
         "clone_timeout_sec", "clone_max_size_mb", "index_timeout_sec", "index_max_files", "max_concurrent_runs",
         "tools_enabled", "max_iterations_cap",
         "max_total_tokens_cap", "max_wall_clock_sec_cap", "allow_fork_prs", "allowed_author_associations",
+        "cli_tools", "cli_tools_file", "extra_path",
     }),
     "aws": frozenset({"aws_access_key_id", "aws_region_name"}),
     # Keep api_base, api_type and api_version host-controlled, matching the comment-argument filter.
@@ -224,6 +225,7 @@ CLI_HOST_ONLY_KEYS_BY_SECTION = {
         "clone_timeout_sec", "clone_max_size_mb", "index_timeout_sec", "index_max_files", "max_concurrent_runs",
         "tools_enabled", "max_iterations_cap",
         "max_total_tokens_cap", "max_wall_clock_sec_cap", "allow_fork_prs", "allowed_author_associations",
+        "cli_tools", "cli_tools_file", "extra_path",
     }),
     "config": frozenset({
         "add_user_to_requests",
@@ -297,6 +299,7 @@ PER_DIRECTORY_HOST_ONLY_KEYS_BY_SECTION = {
         "clone_timeout_sec", "clone_max_size_mb", "index_timeout_sec", "index_max_files", "max_concurrent_runs",
         "tools_enabled", "max_iterations_cap",
         "max_total_tokens_cap", "max_wall_clock_sec_cap", "allow_fork_prs", "allowed_author_associations",
+        "cli_tools", "cli_tools_file", "extra_path",
     }),
     "pr_reviewer": frozenset({
         "enable_large_pr_chunking", "max_number_of_calls", "per_commit_review", "max_commits_per_review",

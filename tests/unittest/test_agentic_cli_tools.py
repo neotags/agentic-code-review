@@ -1,0 +1,112 @@
+"""Host-defined CLI tools for the agentic explorer: parsing, argv safety, scrubbed env and source citations."""
+
+import json
+import stat
+
+import pytest
+
+from pr_agent.algo.agentic.cli_tools import CliToolConfigError, load_cli_tool_specs, parse_cli_tool
+from pr_agent.algo.agentic.notes import verify_citations
+from pr_agent.algo.agentic.tools import ToolContext, ToolRegistry
+from pr_agent.config_security import CLI_HOST_ONLY_KEYS_BY_SECTION, is_repo_host_only_key
+
+
+def _script(directory, name, body):
+    path = directory / name
+    path.write_text("#!/bin/sh\n" + body)
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    return path
+
+
+def _call(name, **args):
+    return {"function": {"name": name, "arguments": json.dumps(args)}}
+
+
+JIRA = {"description": "Fetch an issue", "argv": ["fakejira", "view", "{key}"],
+        "params": {"key": {"pattern": r"AIC-\d+"}}, "env": ["JIRA_TOKEN"], "env_static": {"JIRA_CFG": "/etc/x"}}
+
+
+@pytest.fixture
+def registry(tmp_path, monkeypatch):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _script(bin_dir, "fakejira", 'echo "args=$*"; echo "token=$JIRA_TOKEN cfg=$JIRA_CFG leak=$SECRET_OTHER pwd=$PWD"\n')
+    monkeypatch.setenv("JIRA_TOKEN", "tok")
+    monkeypatch.setenv("SECRET_OTHER", "nope")
+    home = tmp_path / "home"
+    home.mkdir()
+    specs = load_cli_tool_specs({"jira_issue": JIRA}, "", {"code_search"})
+    return ToolRegistry.build(ToolContext(str(tmp_path), str(home), 3000), (), cli_tools=specs,
+                              extra_path=(str(bin_dir),))
+
+
+@pytest.mark.parametrize("raw, message", [
+    ({"argv": ["x"]}, "description"),
+    ({"description": "d", "argv": ["x", "{a}"]}, "placeholders"),
+    ({"description": "d", "argv": ["{a}"], "params": {"a": {}}}, "placeholder"),
+    ({"description": "d", "argv": ["x"], "timeout_sec": 999}, "timeout_sec"),
+    ({"description": "d", "argv": ["x"], "env": ["A=B"]}, "env"),
+])
+def test_parse_rejects_malformed_entries(raw, message):
+    with pytest.raises(CliToolConfigError, match=message):
+        parse_cli_tool("tool", raw)
+
+
+def test_load_skips_bad_and_reserved_entries_and_reads_the_file(tmp_path):
+    file = tmp_path / "tools.toml"
+    file.write_text('[kb]\ndescription = "d"\nargv = ["kbcli", "--", "{q}"]\nparams = { q = {} }\n')
+    specs = load_cli_tool_specs({"code_search": JIRA, "bad": {"argv": []}, "jira_issue": JIRA}, str(file),
+                                {"code_search"})
+    assert sorted(spec.name for spec in specs) == ["jira_issue", "kb"]
+
+
+async def test_dispatch_runs_without_shell_with_scrubbed_env(registry, tmp_path):
+    out = await registry.dispatch(_call("jira_issue", key="AIC-7"))
+    assert "args=view AIC-7" in out
+    assert "token=tok cfg=/etc/x leak= " in out
+    assert f"pwd={tmp_path / 'home'}" in out
+    assert registry.sources["jira_issue"][0] == "AIC-7"
+
+
+@pytest.mark.parametrize("key", ["AIC-1; rm -rf /", "XYZ-1", "-AIC-1", "AIC-1 AIC-2"])
+async def test_dispatch_rejects_values_outside_the_pattern(registry, key):
+    out = await registry.dispatch(_call("jira_issue", key=key))
+    assert out.startswith("Error:") and "jira_issue" not in registry.sources
+
+
+async def test_dash_values_never_become_flags(tmp_path):
+    spec = parse_cli_tool("kb", {"description": "d", "argv": ["fakekb", "{q}"], "params": {"q": {}}})
+    _script(tmp_path, "fakekb", "echo hi\n")
+    registry = ToolRegistry.build(ToolContext(str(tmp_path), str(tmp_path), 3000), (), cli_tools=[spec],
+                                  extra_path=(str(tmp_path),))
+    assert "must not start with '-'" in await registry.dispatch(_call("kb", q="--help"))
+
+
+async def test_failure_and_missing_binary(tmp_path):
+    _script(tmp_path, "failing", "echo nope >&2; exit 3\n")
+    specs = [parse_cli_tool("f", {"description": "d", "argv": ["failing"]}),
+             parse_cli_tool("m", {"description": "d", "argv": ["no-such-binary-xyz"]})]
+    registry = ToolRegistry.build(ToolContext(str(tmp_path), str(tmp_path), 3000), (), cli_tools=specs,
+                                  extra_path=(str(tmp_path),))
+    assert set(registry.tools) == {"f"}
+    assert "status 3: nope" in await registry.dispatch(_call("f"))
+    assert "f" not in registry.sources
+
+
+def test_source_citations_must_match_what_a_tool_returned(tmp_path):
+    notes = "\n".join([
+        "## Requirements and domain context",
+        "- Rejects negative amounts [source: jira_issue AIC-7]",
+        "- Invented ticket [source: jira_issue AIC-99]",
+        "- Wrong tool [source: kb_search AIC-7]",
+        "- No citation at all",
+    ])
+    kept, dropped = verify_citations(notes, str(tmp_path), {"jira_issue": ["AIC-7", "summary of AIC-7"]})
+    assert "AIC-7]" in kept and "AIC-99" not in kept and "kb_search" not in kept and "No citation" not in kept
+    assert dropped == 3
+
+
+def test_cli_tool_keys_are_host_only():
+    for key in ("cli_tools", "cli_tools_file", "extra_path"):
+        assert is_repo_host_only_key("agentic_review", key)
+        assert key in CLI_HOST_ONLY_KEYS_BY_SECTION["agentic_review"]

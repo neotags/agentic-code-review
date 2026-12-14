@@ -54,7 +54,7 @@ async def gate_reason(reviewer, settings: AgenticSettings, model: str) -> str | 
     handler = getattr(reviewer, "ai_handler", None)
     if handler is None or not handler.supports_tools(model, settings.tool_calling):
         return "tool_calling"
-    if not settings.tools_enabled:
+    if not settings.tools_enabled and not settings.cli_tools:
         return "no_tools"
     # GitLab answers this with a members API call, so keep it off the webhook event loop.
     association, is_fork = await asyncio.to_thread(provider.get_agentic_author_trust)
@@ -82,7 +82,8 @@ def _diff_text(files) -> str:
 
 
 def render_prompts(reviewer, files, settings: AgenticSettings, seed: str = "",
-                   codegraph: bool = False, index_tools: tuple[str, ...] | None = None) -> tuple[str, str]:
+                   codegraph: bool = False, index_tools: tuple[str, ...] | None = None,
+                   external_tools: tuple[str, ...] = ()) -> tuple[str, str]:
     # The prompt names only the index tools that are registered; without a list, all of them count as offered.
     offered = tuple(index_tools) if index_tools is not None else (CODEGRAPH_TOOLS if codegraph else ())
     prompts = get_settings().agentic_review_prompt
@@ -100,6 +101,7 @@ def render_prompts(reviewer, files, settings: AgenticSettings, seed: str = "",
         "has_callers": "codegraph_callers" in offered,
         "has_impact": "codegraph_impact" in offered,
         "has_explore": "codegraph_explore" in offered,
+        "external_tools": ", ".join(external_tools),
         # Roughly 1.3 tokens per word, leaving headroom under the context cap.
         "max_note_words": max(100, settings.context_max_tokens // 2),
     }
@@ -186,18 +188,20 @@ async def _explore(reviewer, run, files, settings: AgenticSettings, model: str, 
     stats["failed_stage"] = "explore"
     ctx = ToolContext(run.repo_dir, run.home, settings.tool_output_max_tokens)
     index_ready = await _index(ctx, settings, deadline, stats)
-    registry = ToolRegistry.build(ctx, settings.tools_enabled, index_ready=index_ready)
+    registry = ToolRegistry.build(ctx, settings.tools_enabled, index_ready=index_ready,
+                                  cli_tools=settings.cli_tools, extra_path=settings.extra_path)
     if not registry.tools:
         raise RuntimeError("no explorer tool is available")
     seed = await dependents_seed(ctx, files) if index_ready else ""
     stats.update({"seed_files": len(seed.splitlines()), "seed_chars": len(seed)})
     system, user = render_prompts(reviewer, files, settings, seed=seed,
                                   codegraph=any(name in registry.tools for name in CODEGRAPH_TOOLS),
-                                  index_tools=tuple(name for name in CODEGRAPH_TOOLS if name in registry.tools))
+                                  index_tools=tuple(name for name in CODEGRAPH_TOOLS if name in registry.tools),
+                                  external_tools=tuple(name for name, tool in registry.tools.items() if tool.external))
     budget = Budget(settings.max_iterations, settings.max_total_tokens, deadline)
     result = await explore(reviewer.ai_handler, model, system, user, registry, budget)
     stats.pop("failed_stage", None)
-    notes, dropped = verify_citations(result.notes or "", run.repo_dir)
+    notes, dropped = verify_citations(result.notes or "", run.repo_dir, registry.sources)
     stats.update({
         "iterations": budget.iterations, "prompt_tokens": budget.prompt_tokens,
         "completion_tokens": budget.completion_tokens, "tool_calls": result.tool_calls,
