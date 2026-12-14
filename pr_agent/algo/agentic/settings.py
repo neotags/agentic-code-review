@@ -75,8 +75,8 @@ def load_settings() -> AgenticSettings:
                            _positive_int(settings.agentic_review.get("max_total_tokens_cap"), 250000))
     max_wall_clock_sec = min(_positive_int(settings.agentic_review.get("max_wall_clock_sec"), 180),
                              _positive_int(settings.agentic_review.get("max_wall_clock_sec_cap"), 200))
-    agentic = settings.agentic_review
-    cli_tools = load_cli_tool_specs(agentic.get("cli_tools"), str(agentic.get("cli_tools_file") or "").strip(),
+    cli_tools = load_cli_tool_specs(settings.agentic_review.get("cli_tools"),
+                                    str(settings.agentic_review.get("cli_tools_file") or "").strip(),
                                     set(EXPLORER_TOOLS))
     return AgenticSettings(
         producer=str(settings.agentic_review.get("producer") or PRODUCER_CHANGED_FILES).strip().lower(),
@@ -96,5 +96,5 @@ def load_settings() -> AgenticSettings:
         allow_fork_prs=_bool(settings.agentic_review.get("allow_fork_prs"), "allow_fork_prs"),
         allowed_author_associations=tuple(item.upper() for item in associations),
         cli_tools=cli_tools,
-        extra_path=_string_list(agentic.get("extra_path"), ()),
+        extra_path=_string_list(settings.agentic_review.get("extra_path"), ()),
     )
