@@ -107,7 +107,7 @@ env = ["ONYX_API_KEY"]
 - **Same gates and limits** as the built-in tools: only for PRs that pass the author and fork policy, output cut at
   `tool_output_max_tokens`, and every call is audit-logged by tool name and argument names.
 - **Citations.** A fact from one of these tools is cited as `[source: <tool> <id>]`. The note is kept only if `<id>`
-  appeared in that tool's arguments or output during the run; otherwise it is dropped like a bad `path:line`.
+  appeared in that tool's output during the run, as a whole token (`AIC-7` does not match `AIC-70`); otherwise it is dropped like a bad `path:line`.
 - **Using them per project.** The maintainers' `REVIEW.md` rules reach the explorer, so a repository can say when to
   use a tool, for example "if the MR mentions a Jira key, read it with `jira_issue` and check the change against its
   acceptance criteria". Give the tools read-only credentials: tool output is untrusted data and a crafted PR may try

@@ -43,22 +43,29 @@ def _is_citation(path: str, repo_dir: str) -> bool:
     return _resolve(repo_dir, path) is not None
 
 
+def _seen(ident: str, outputs) -> bool:
+    """Whether ``ident`` appears as a whole token in one of the tool outputs (``AIC-7`` is not found in ``AIC-70``)."""
+    if not ident:
+        return False
+    pattern = re.compile(rf"(?<![\w-]){re.escape(ident)}(?![\w-])")
+    return any(pattern.search(text) for text in outputs)
+
+
 def verify_citations(notes: str, repo_dir: str, sources: dict | None = None) -> tuple[str, int]:
     """Drop note lines citing a ``path:line`` that does not exist in the clone, and bullets that cite nothing.
 
     Returns ``(notes, dropped)``. Headings, blank lines and other non-bullet lines are kept as they are. This
     proves a location exists, not that the claim is true; the review prompt still says to verify.
 
-    ``sources`` maps an external tool name to the texts it returned in this run: a ``[source: tool id]`` citation
-    holds only when ``id`` appears in one of them.
+    ``sources`` maps an external tool name to the outputs it returned in this run: a ``[source: tool id]`` citation
+    holds only when ``id`` appears in one of them as a whole token. Arguments do not count: the model wrote them.
     """
     sources = sources or {}
     cache: dict = {}
     kept, dropped = [], 0
     for line in notes.splitlines():
         cited = _SOURCE.findall(line)
-        sources_ok = all(ident.strip() and any(ident.strip() in text for text in sources.get(tool, ()))
-                         for tool, ident in cited)
+        sources_ok = all(_seen(ident.strip(), sources.get(tool, ())) for tool, ident in cited)
         citations = [match for match in _CITATION.findall(_SOURCE.sub("", line)) if _is_citation(match[0], repo_dir)]
         valid = sources_ok and (bool(citations) or bool(cited) or not _BULLET.match(line))
         for path, start, end in citations:

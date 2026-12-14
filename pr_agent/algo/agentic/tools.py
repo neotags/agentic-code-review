@@ -311,7 +311,7 @@ class ToolRegistry:
     ctx: ToolContext
     tools: dict = field(default_factory=dict)
     log: list = field(default_factory=list)  # audit: tool name, argument keys, result size
-    sources: dict = field(default_factory=dict)  # external tool name -> texts (arguments, output) it has returned
+    sources: dict = field(default_factory=dict)  # external tool name -> outputs it has returned
 
     @classmethod
     def build(cls, ctx: ToolContext, enabled, index_ready: bool = False, cli_tools=(),
@@ -358,7 +358,7 @@ class ToolRegistry:
             entry["ok"] = True
             if tool.external:
                 result = clip_tokens(result, self.ctx.output_max_tokens)
-                self.sources.setdefault(name, []).extend([*(str(v) for v in args.values()), result])
+                self.sources.setdefault(name, []).append(result)
         except ToolError as e:
             result = f"Error: {e}"
         except Exception as e:

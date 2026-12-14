@@ -1,12 +1,16 @@
 """Host-defined CLI tools for the agentic explorer: parsing, argv safety, scrubbed env and source citations."""
 
+import dataclasses
 import json
 import stat
+from types import SimpleNamespace
 
 import pytest
 
+from pr_agent.algo.agentic import explore as explore_module
 from pr_agent.algo.agentic.cli_tools import CliToolConfigError, load_cli_tool_specs, parse_cli_tool
 from pr_agent.algo.agentic.notes import verify_citations
+from pr_agent.algo.agentic.settings import load_settings
 from pr_agent.algo.agentic.tools import ToolContext, ToolRegistry
 from pr_agent.config_security import CLI_HOST_ONLY_KEYS_BY_SECTION, is_repo_host_only_key
 
@@ -65,7 +69,7 @@ async def test_dispatch_runs_without_shell_with_scrubbed_env(registry, tmp_path)
     assert "args=view AIC-7" in out
     assert "token=tok cfg=/etc/x leak= " in out
     assert f"pwd={tmp_path / 'home'}" in out
-    assert registry.sources["jira_issue"][0] == "AIC-7"
+    assert registry.sources["jira_issue"] == [out]  # only the output is evidence, not the model's arguments
 
 
 @pytest.mark.parametrize("key", ["AIC-1; rm -rf /", "XYZ-1", "-AIC-1", "AIC-1 AIC-2"])
@@ -101,7 +105,7 @@ def test_source_citations_must_match_what_a_tool_returned(tmp_path):
         "- Wrong tool [source: kb_search AIC-7]",
         "- No citation at all",
     ])
-    kept, dropped = verify_citations(notes, str(tmp_path), {"jira_issue": ["AIC-7", "summary of AIC-7"]})
+    kept, dropped = verify_citations(notes, str(tmp_path), {"jira_issue": ["AIC-7: summary"]})
     assert "AIC-7]" in kept and "AIC-99" not in kept and "kb_search" not in kept and "No citation" not in kept
     assert dropped == 3
 
@@ -110,3 +114,53 @@ def test_cli_tool_keys_are_host_only():
     for key in ("cli_tools", "cli_tools_file", "extra_path"):
         assert is_repo_host_only_key("agentic_review", key)
         assert key in CLI_HOST_ONLY_KEYS_BY_SECTION["agentic_review"]
+
+
+def test_source_ids_match_whole_tokens_only(tmp_path):
+    notes = "- One [source: kb_search AIC-7]\n- Two [source: kb_search Foo v2]"
+    kept, dropped = verify_citations(notes, str(tmp_path), {"kb_search": ["see AIC-70 and Foo v22"]})
+    assert kept == "" and dropped == 2
+    kept, dropped = verify_citations(notes, str(tmp_path), {"kb_search": ["see AIC-7 and (Foo v2)"]})
+    assert dropped == 0
+
+
+async def test_output_over_the_cap_is_returned_truncated_not_an_error(tmp_path):
+    _script(tmp_path, "big", "yes AIC-7 | head -c 200000\n")
+    spec = parse_cli_tool("big", {"description": "d", "argv": ["big"]})
+    registry = ToolRegistry.build(ToolContext(str(tmp_path), str(tmp_path), 3000), (), cli_tools=[spec],
+                                  extra_path=(str(tmp_path),))
+    out = await registry.dispatch(_call("big"))
+    assert out.startswith("AIC-7") and "exited with status" not in out
+    assert registry.sources["big"] == [out]
+
+
+@pytest.mark.parametrize("params", [{"key": "^AIC-\\d+$"}, {"key": 5}])
+def test_a_param_that_is_not_a_table_rejects_the_tool(params):
+    with pytest.raises(CliToolConfigError, match="must be a table"):
+        parse_cli_tool("t", {"description": "d", "argv": ["x", "{key}"], "params": params})
+
+
+def test_a_relative_command_path_is_rejected_but_a_bare_name_or_absolute_path_is_not():
+    with pytest.raises(CliToolConfigError, match="absolute"):
+        parse_cli_tool("t", {"description": "d", "argv": ["bin/jira"]})
+    parse_cli_tool("t", {"description": "d", "argv": ["jira"]})
+    parse_cli_tool("t", {"description": "d", "argv": ["/opt/x/jira"]})
+
+
+async def test_cli_tools_alone_satisfy_the_no_tools_gate():
+    provider = SimpleNamespace(supports_agentic_clone=lambda: True, get_agentic_author_trust=lambda: ("MEMBER", False))
+    reviewer = SimpleNamespace(git_provider=provider, ai_handler=SimpleNamespace(supports_tools=lambda *_: True))
+    bare = dataclasses.replace(load_settings(), tools_enabled=(), cli_tools=())
+    assert await explore_module.gate_reason(reviewer, bare, "m") == "no_tools"
+    spec = parse_cli_tool("t", {"description": "d", "argv": ["x"]})
+    assert await explore_module.gate_reason(reviewer, dataclasses.replace(bare, cli_tools=(spec,)), "m") is None
+
+
+def test_prompt_names_external_tools_and_the_requirements_section_only_when_offered():
+    reviewer = SimpleNamespace(vars={"title": "T", "description": ""})
+    files = [SimpleNamespace(filename="a.py", patch="+x", edit_type=None, num_plus_lines=1, num_minus_lines=0)]
+    system, _ = explore_module.render_prompts(reviewer, files, load_settings(), external_tools=("jira_issue", "kb"))
+    assert "(jira_issue, kb)" in system and "## Requirements and domain context" in system
+    assert "[source: <tool> <id>]" in system
+    system, _ = explore_module.render_prompts(reviewer, files, load_settings())
+    assert "External context tools" not in system and "Requirements and domain context" not in system

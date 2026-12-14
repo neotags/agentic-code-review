@@ -77,6 +77,8 @@ def _string_tuple(value, what: str) -> tuple[str, ...]:
 def _parse_param(name: str, raw) -> ParamSpec:
     if not PARAM_NAME.fullmatch(name):
         raise CliToolConfigError(f"parameter name {name!r} is invalid")
+    if not isinstance(raw, dict) and not hasattr(raw, "to_dict"):
+        raise CliToolConfigError(f"parameter {name} must be a table, for example {{ pattern = '...' }}")
     raw = _as_dict(raw)
     max_chars = raw.get("max_chars", DEFAULT_PARAM_MAX_CHARS)
     if not isinstance(max_chars, int) or isinstance(max_chars, bool) or not 1 <= max_chars <= MAX_PARAM_CHARS:
@@ -99,6 +101,8 @@ def parse_cli_tool(name: str, raw) -> CliToolSpec:
     argv = _string_tuple(raw.get("argv"), "argv")
     if not argv or not argv[0]:
         raise CliToolConfigError("argv must start with the command")
+    if os.sep in argv[0] and not os.path.isabs(argv[0]):
+        raise CliToolConfigError("a command path must be absolute, or a bare name found on PATH or extra_path")
     if PLACEHOLDER.search(argv[0]):
         raise CliToolConfigError("the command itself cannot be a placeholder")
     params = {pname: _parse_param(pname, praw) for pname, praw in _as_dict(raw.get("params")).items()}
@@ -193,7 +197,9 @@ def make_handler(spec: CliToolSpec, binary: str, extra_path: tuple[str, ...]):
                 max_bytes=ctx.output_max_tokens * 16, stderr_max_bytes=STDERR_MAX_BYTES)
         except CommandFailed as e:
             raise ToolError(str(e)) from e
-        if returncode != 0:
+        # A signal with stdout full is the kill at the output cap: the output is only cut short, not a failure.
+        capped = returncode < 0 and len(output) >= ctx.output_max_tokens * 16
+        if returncode != 0 and not capped:
             detail = stderr.decode("utf-8", errors="replace").strip()
             raise ToolError(f"{spec.name} exited with status {returncode}" + (f": {detail}" if detail else ""))
         return output.decode("utf-8", errors="replace").strip() or "No results."
