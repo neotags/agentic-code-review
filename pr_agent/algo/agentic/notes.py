@@ -65,7 +65,9 @@ def verify_citations(notes: str, repo_dir: str, sources: dict | None = None) -> 
     kept, dropped = [], 0
     for line in notes.splitlines():
         cited = _SOURCE.findall(line)
-        sources_ok = all(_seen(ident.strip(), sources.get(tool, ())) for tool, ident in cited)
+        # `[source: tool AIC-1, AIC-2]` cites two ids; each must have been seen.
+        sources_ok = all(_seen(one, sources.get(tool, ())) for tool, ident in cited
+                         for one in (part.strip() for part in ident.split(",")) if one)
         citations = [match for match in _CITATION.findall(_SOURCE.sub("", line)) if _is_citation(match[0], repo_dir)]
         valid = sources_ok and (bool(citations) or bool(cited) or not _BULLET.match(line))
         for path, start, end in citations:

@@ -85,6 +85,8 @@ def _parse_param(name: str, raw) -> ParamSpec:
     if not isinstance(max_chars, int) or isinstance(max_chars, bool) or not 1 <= max_chars <= MAX_PARAM_CHARS:
         raise CliToolConfigError(f"parameter {name}: max_chars must be an integer in 1..{MAX_PARAM_CHARS}")
     pattern = raw.get("pattern")
+    if "pattern" in raw and (not isinstance(pattern, str) or not pattern):
+        raise CliToolConfigError(f"parameter {name}: pattern must be a non-empty string (omit it for no constraint)")
     try:
         compiled = compile_user_regex(pattern) if pattern else None
     except (re.error, TypeError) as e:
@@ -129,7 +131,11 @@ def load_cli_tool_specs(inline, file_path: str, reserved: set) -> tuple[CliToolS
     if file_path:
         try:
             with open(file_path, "rb") as handle:
-                raw.update(_as_dict(tomllib.load(handle)))
+                from_file = _as_dict(tomllib.load(handle))
+            for name in raw.keys() & from_file.keys():
+                get_logger().warning(f"agentic_review: cli tool {name!r} is in both cli_tools and cli_tools_file; "
+                                     "the file wins")
+            raw.update(from_file)
         except (OSError, tomllib.TOMLDecodeError) as e:
             get_logger().warning(f"agentic_review: cli_tools_file unreadable: {type(e).__name__}")
     specs = []
@@ -152,7 +158,7 @@ def search_path(extra_path: tuple[str, ...]) -> str:
 def resolve_binary(spec: CliToolSpec, extra_path: tuple[str, ...]) -> str | None:
     command = spec.argv[0]
     if os.sep in command:
-        return command if os.access(command, os.X_OK) else None
+        return command if os.path.isfile(command) and os.access(command, os.X_OK) else None
     return shutil.which(command, path=search_path(extra_path))
 
 
@@ -191,6 +197,15 @@ def tool_environment(spec: CliToolSpec, home: str, extra_path: tuple[str, ...]) 
     return env
 
 
+def _scrub(text: str, spec: CliToolSpec) -> str:
+    """Mask the tool's secret values in text going back to the model (a CLI may echo them in an error)."""
+    for key in spec.env:
+        value = os.environ.get(key, "")
+        if len(value) >= 4:
+            text = text.replace(value, "***")
+    return text
+
+
 def make_handler(spec: CliToolSpec, binary: str, extra_path: tuple[str, ...], tool_error):
     """Build the tool handler; tool_error is tools.py's ToolError, passed in to avoid an import cycle."""
 
@@ -205,7 +220,7 @@ def make_handler(spec: CliToolSpec, binary: str, extra_path: tuple[str, ...], to
         # A signal with stdout full is the kill at the output cap: the output is only cut short, not a failure.
         capped = returncode < 0 and len(output) >= ctx.output_max_tokens * 16
         if returncode != 0 and not capped:
-            detail = stderr.decode("utf-8", errors="replace").strip()
+            detail = _scrub(stderr.decode("utf-8", errors="replace").strip(), spec)
             raise tool_error(f"{spec.name} exited with status {returncode}" + (f": {detail}" if detail else ""))
         return output.decode("utf-8", errors="replace").strip() or "No results."
 

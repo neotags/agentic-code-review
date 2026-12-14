@@ -9,7 +9,12 @@ from types import SimpleNamespace
 import pytest
 
 from pr_agent.algo.agentic import explore as explore_module
-from pr_agent.algo.agentic.cli_tools import CliToolConfigError, load_cli_tool_specs, parse_cli_tool
+from pr_agent.algo.agentic.cli_tools import (
+    CliToolConfigError,
+    load_cli_tool_specs,
+    parse_cli_tool,
+    resolve_binary,
+)
 from pr_agent.algo.agentic.notes import verify_citations
 from pr_agent.algo.agentic.settings import load_settings
 from pr_agent.algo.agentic.tools import ToolContext, ToolRegistry
@@ -183,3 +188,37 @@ async def test_a_backtracking_host_pattern_cannot_stall_the_event_loop(tmp_path)
 def test_an_oversized_host_pattern_rejects_the_tool():
     with pytest.raises(CliToolConfigError, match="invalid pattern"):
         parse_cli_tool("t", {"description": "d", "argv": ["x", "{k}"], "params": {"k": {"pattern": "a" * 2000}}})
+
+
+def test_an_empty_or_non_string_pattern_rejects_the_tool():
+    for pattern in ("", 5):
+        with pytest.raises(CliToolConfigError, match="non-empty string"):
+            parse_cli_tool("t", {"description": "d", "argv": ["x", "{k}"], "params": {"k": {"pattern": pattern}}})
+
+
+def test_a_directory_is_not_a_command(tmp_path):
+    spec = parse_cli_tool("t", {"description": "d", "argv": [str(tmp_path)]})
+    assert resolve_binary(spec, ()) is None
+
+
+async def test_stderr_returned_to_the_model_has_the_tools_secrets_masked(tmp_path, monkeypatch):
+    monkeypatch.setenv("JIRA_TOKEN", "s3cr3t-value")
+    _script(tmp_path, "leaky", 'echo "GET https://u:$JIRA_TOKEN@jira/x 401" >&2; exit 1\n')
+    spec = parse_cli_tool("leaky", {"description": "d", "argv": ["leaky"], "env": ["JIRA_TOKEN"]})
+    registry = ToolRegistry.build(ToolContext(str(tmp_path), str(tmp_path), 3000), (), cli_tools=[spec],
+                                  extra_path=(str(tmp_path),))
+    out = await registry.dispatch(_call("leaky"))
+    assert "401" in out and "s3cr3t-value" not in out and "***" in out
+
+
+def test_one_citation_may_name_several_ids(tmp_path):
+    notes = "- A [source: jira_issue AIC-1, AIC-2]\n- B [source: jira_issue AIC-1, AIC-9]"
+    kept, dropped = verify_citations(notes, str(tmp_path), {"jira_issue": ["AIC-1 and AIC-2"]})
+    assert kept == "- A [source: jira_issue AIC-1, AIC-2]" and dropped == 1
+
+
+def test_a_cli_tools_file_entry_wins_over_an_inline_one_with_a_warning(tmp_path):
+    file = tmp_path / "t.toml"
+    file.write_text('[jira_issue]\ndescription = "from file"\nargv = ["fakejira"]\n')
+    specs = load_cli_tool_specs({"jira_issue": JIRA}, str(file), set())
+    assert [spec.description for spec in specs] == ["from file"]
